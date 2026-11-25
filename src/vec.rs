@@ -156,3 +156,61 @@ impl Display for Vec4 {
         write!(f, "vec4({}, {}, {}, {})", self.0.x, self.0.y, self.0.z, self.0.w)
     }
 }
+
+/// Rotation quaternion (`x, y, z, w`, f32). Like the vectors it is an immutable `Copy`
+/// value type; unlike them `*` is the Hamilton product (and `quat * vec3` rotates), so it
+/// gets its own wrapper instead of the component-wise `vec_wrapper!` arithmetic.
+#[derive(Debug, Clone, Copy, PartialEq, Collect)]
+#[collect(require_static)]
+pub struct Quat(pub glam::Quat);
+
+impl Deref for Quat {
+    type Target = glam::Quat;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<glam::Quat> for Quat {
+    fn from(v: glam::Quat) -> Self {
+        Self(v)
+    }
+}
+impl From<Quat> for glam::Quat {
+    fn from(v: Quat) -> Self {
+        v.0
+    }
+}
+
+impl Quat {
+    pub fn new(x: f32, y: f32, z: f32, w: f32) -> Self {
+        Self(glam::Quat::from_xyzw(x, y, z, w))
+    }
+}
+
+/// Hamilton product: `a * b` applies `b` first, then `a`.
+impl Mul for Quat {
+    type Output = Self;
+    fn mul(self, r: Self) -> Self {
+        Self(self.0 * r.0)
+    }
+}
+/// Rotate a vector.
+impl Mul<Vec3> for Quat {
+    type Output = Vec3;
+    fn mul(self, v: Vec3) -> Vec3 {
+        Vec3(self.0 * v.0)
+    }
+}
+impl Neg for Quat {
+    type Output = Self;
+    fn neg(self) -> Self {
+        Self(-self.0)
+    }
+}
+
+impl Display for Quat {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "quat({}, {}, {}, {})", self.0.x, self.0.y, self.0.z, self.0.w)
+    }
+}

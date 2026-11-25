@@ -120,7 +120,9 @@ fn value_snapshot(v: &Value) -> Option<ExVal> {
         | Value::Infinity(_)
         | Value::String(_) => Some(v.clone().into()),
         #[cfg(feature = "vector")]
-        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => Some(v.clone().into()),
+        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) => {
+            Some(v.clone().into())
+        }
         Value::Table(t) => {
             // pure-data deep copy: `to_exval` converts references to `Meta`/`UserData`
             // placeholders, so a table is only clonable if the result contains none.

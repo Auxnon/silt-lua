@@ -179,7 +179,7 @@ fn too_many_arguments(n: usize) -> SiltError {
 #[inline]
 fn is_vector(v: &Value<'_>) -> bool {
     #[cfg(feature = "vector")]
-    if let Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) = v {
+    if let Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) = v {
         return true;
     }
     let _ = v;
@@ -203,6 +203,10 @@ fn vector_field<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, Sil
                 (Value::Vec4(v), b'y') => Some(v.0.y),
                 (Value::Vec4(v), b'z') => Some(v.0.z),
                 (Value::Vec4(v), b'w') => Some(v.0.w),
+                (Value::Quat(v), b'x') => Some(v.0.x),
+                (Value::Quat(v), b'y') => Some(v.0.y),
+                (Value::Quat(v), b'z') => Some(v.0.z),
+                (Value::Quat(v), b'w') => Some(v.0.w),
                 _ => None,
             };
             if let Some(c) = c {
@@ -753,6 +757,16 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "vec3",
     #[cfg(feature = "vector")]
     "vec4",
+    #[cfg(feature = "vector")]
+    "quat",
+    #[cfg(feature = "vector")]
+    "quat_axis",
+    #[cfg(feature = "vector")]
+    "quat_euler",
+    #[cfg(feature = "vector")]
+    "quat_between",
+    #[cfg(feature = "vector")]
+    "quat_look",
 ];
 
 pub struct Lua {
@@ -2372,7 +2386,29 @@ impl<'gc> VM<'gc> {
                 OpCode::DEFINE_LOCAL { constant: _ } => todo!(),
                 OpCode::ADD => binary_op_push!(self, ep, frame, frames, frame_count, code, ip, +, Add),
                 OpCode::SUB => binary_op_push!(self, ep, frame, frames, frame_count, code, ip, -, Sub),
-                OpCode::MULTIPLY => binary_op_push!(self, ep, frame, frames, frame_count, code, ip, *, Mul),
+                OpCode::MULTIPLY => {
+                    // Quaternions: `q * q` is the Hamilton product and `q * vec3`
+                    // rotates the vector; nothing else multiplies with a quat.
+                    #[cfg(feature = "vector")]
+                    if let Value::Quat(q) = self.stack[self.stack_count - 2] {
+                        let res = match self.stack[self.stack_count - 1] {
+                            Value::Quat(r) => Value::Quat(q * r),
+                            Value::Vec3(v) => Value::Vec3(q * v),
+                            ref other => {
+                                break Err(SiltError::ExpOpValueWithValue(
+                                    ValueTypes::Quat,
+                                    MetaMethod::Mul,
+                                    other.to_error(),
+                                ))
+                            }
+                        };
+                        self.stack_count -= 1;
+                        self.stack[self.stack_count - 1] = res;
+                        ip += 1;
+                        continue;
+                    }
+                    binary_op_push!(self, ep, frame, frames, frame_count, code, ip, *, Mul)
+                }
                 OpCode::DIVIDE => {
                     let right = self.pop();
                     let left = self.pop();
@@ -2636,6 +2672,12 @@ impl<'gc> VM<'gc> {
                             let nv = -*v;
                             self.pop();
                             self.push(Value::Vec4(nv))
+                        }
+                        #[cfg(feature = "vector")]
+                        Value::Quat(v) => {
+                            let nv = -*v;
+                            self.pop();
+                            self.push(Value::Quat(nv))
                         }
                         // None => Err(SiltError::EarlyEndOfFile)?,
                         c => break Err(SiltError::ExpInvalidNegation(c.to_error())),
@@ -3371,7 +3413,7 @@ impl<'gc> VM<'gc> {
                         // Vectors dispatch methods through the `vec` library,
                         // exactly like strings: `v:length()` == vec.length(v).
                         #[cfg(feature = "vector")]
-                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => {
+                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) => {
                             match self.vec_lib {
                                 Value::Table(t) => t.borrow().get_value(&key),
                                 _ => Value::Nil,
@@ -3417,7 +3459,9 @@ impl<'gc> VM<'gc> {
                         // A longer chain (`v.x.y`) goes through operate_table, which
                         // reports indexing the component.
                         #[cfg(feature = "vector")]
-                        v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_)) if *depth == 1 => {
+                        v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_))
+                            if *depth == 1 =>
+                        {
                             match vector_field(v, &self.stack[table_point + 1]) {
                                 Ok(c) => {
                                     self.stack_count = table_point + 1;
@@ -3427,7 +3471,7 @@ impl<'gc> VM<'gc> {
                             }
                         }
                         #[cfg(feature = "vector")]
-                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => {
+                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) => {
                             if let Err(e) = self.operate_table(ep, *depth, None) {
                                 break Err(e);
                             }
@@ -3561,6 +3605,8 @@ impl<'gc> VM<'gc> {
             (Value::Vec3(a), Value::Vec3(b)) => a == b,
             #[cfg(feature = "vector")]
             (Value::Vec4(a), Value::Vec4(b)) => a == b,
+            #[cfg(feature = "vector")]
+            (Value::Quat(a), Value::Quat(b)) => a == b,
             (_, _) => false,
         }
     }
@@ -4304,13 +4350,19 @@ impl<'gc> VM<'gc> {
         self.string_lib = string_t;
         self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "string")), string_t);
 
-        // Vector library (feature `vector`): global `vec2`/`vec3`/`vec4` constructors and
-        // the `vec` method table (`v:length()` etc., dispatched like the string library).
+        // Vector library (feature `vector`): global `vec2`/`vec3`/`vec4` and `quat*`
+        // constructors and the `vec` method table shared by vectors and quats
+        // (`v:length()` etc., dispatched like the string library).
         #[cfg(feature = "vector")]
         {
             self.register_native_function(mc, "vec2", crate::vector_lib::vec2);
             self.register_native_function(mc, "vec3", crate::vector_lib::vec3);
             self.register_native_function(mc, "vec4", crate::vector_lib::vec4);
+            self.register_native_function(mc, "quat", crate::vector_lib::quat);
+            self.register_native_function(mc, "quat_axis", crate::vector_lib::quat_axis);
+            self.register_native_function(mc, "quat_euler", crate::vector_lib::quat_euler);
+            self.register_native_function(mc, "quat_between", crate::vector_lib::quat_between);
+            self.register_native_function(mc, "quat_look", crate::vector_lib::quat_look);
             let mut vec = self.raw_table();
             self.register_native_function_to(mc, &mut vec, "length", crate::vector_lib::length);
             self.register_native_function_to(
@@ -4335,6 +4387,21 @@ impl<'gc> VM<'gc> {
                 "ray_triangle",
                 crate::vector_lib::ray_triangle,
             );
+            self.register_native_function_to(mc, &mut vec, "min", crate::vector_lib::min);
+            self.register_native_function_to(mc, &mut vec, "max", crate::vector_lib::max);
+            self.register_native_function_to(mc, &mut vec, "abs", crate::vector_lib::abs);
+            self.register_native_function_to(mc, &mut vec, "floor", crate::vector_lib::floor);
+            self.register_native_function_to(mc, &mut vec, "clamp", crate::vector_lib::clamp);
+            self.register_native_function_to(mc, &mut vec, "angle", crate::vector_lib::angle);
+            self.register_native_function_to(mc, &mut vec, "project", crate::vector_lib::project);
+            self.register_native_function_to(mc, &mut vec, "with_x", crate::vector_lib::with_x);
+            self.register_native_function_to(mc, &mut vec, "with_y", crate::vector_lib::with_y);
+            self.register_native_function_to(mc, &mut vec, "with_z", crate::vector_lib::with_z);
+            self.register_native_function_to(mc, &mut vec, "with_w", crate::vector_lib::with_w);
+            self.register_native_function_to(mc, &mut vec, "inverse", crate::vector_lib::inverse);
+            self.register_native_function_to(mc, &mut vec, "slerp", crate::vector_lib::slerp);
+            self.register_native_function_to(mc, &mut vec, "euler", crate::vector_lib::euler);
+            self.register_native_function_to(mc, &mut vec, "axis", crate::vector_lib::axis);
             let vec_t = self.wrap_table(mc, vec);
             self.vec_lib = vec_t;
             self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "vec")), vec_t);
