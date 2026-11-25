@@ -339,6 +339,18 @@ struct LoopCtx {
     base_local_count: usize,
     /// chunk indices of emitted `FORWARD(0)` break jumps, patched to the loop exit.
     break_jumps: Vec<usize>,
+    /// `scope_depth` outside the body's scope: locals deeper than this belong to the
+    /// current iteration, and a `continue` unwinds them.
+    body_depth: usize,
+    /// `FORWARD(0)` jumps of `continue`, patched to the end of the body (after its
+    /// scope's pops, just before the loop's own step/rewind).
+    continue_jumps: Vec<usize>,
+    /// `repeat … until`: `continue` goes to the condition, which is compiled with the
+    /// whole body's locals still on the stack.
+    is_repeat: bool,
+    /// For `repeat`: each continue's `(NILS(0) index, body locals live at that point)`;
+    /// the NILS is patched to fill in the locals declared after it.
+    repeat_continues: Vec<(usize, usize)>,
 }
 
 #[cfg(feature = "typing")]
@@ -403,6 +415,8 @@ struct AssignmentState {
     var_set_stack: Vec<Option<(OpCode, OpCode)>>,
     expected_multi: u8,
     can_multivar_set: bool,
+    /// the enclosing function's loops: `break`/`continue` never cross a function
+    loops: Vec<LoopCtx>,
     #[cfg(feature = "typing")]
     type_stack: Vec<crate::types::Type>,
     #[cfg(feature = "typing")]
@@ -649,6 +663,7 @@ impl Compiler {
             var_set_stack: std::mem::take(&mut self.var_set_stack),
             expected_multi: self.expected_multi,
             can_multivar_set: self.can_multivar_set,
+            loops: std::mem::take(&mut self.loops),
             #[cfg(feature = "typing")]
             type_stack: std::mem::take(&mut self.tc.stack),
             #[cfg(feature = "typing")]
@@ -661,6 +676,7 @@ impl Compiler {
         self.var_set_stack = s.var_set_stack;
         self.expected_multi = s.expected_multi;
         self.can_multivar_set = s.can_multivar_set;
+        self.loops = s.loops;
         #[cfg(feature = "typing")]
         {
             self.tc.stack = s.type_stack;
@@ -2572,7 +2588,10 @@ fn statement<'c>(
 
     pre_statement(this);
 
+    let is_continue = matches!(this.peek(it)?, Token::Identifier(name) if name == "continue")
+        && is_continue_statement(it);
     match this.peek(it)? {
+        _ if is_continue => continue_statement(this, f, it)?,
         Token::Print => print(this, mc, f, it)?,
         Token::If => if_statement(this, mc, f, it)?,
         Token::Do => {
@@ -2802,7 +2821,101 @@ fn begin_loop(this: &mut Compiler) {
     this.loops.push(LoopCtx {
         base_local_count: this.local_count,
         break_jumps: vec![],
+        body_depth: this.scope_depth,
+        continue_jumps: vec![],
+        is_repeat: false,
+        repeat_continues: vec![],
     });
+}
+
+/// Land every pending `continue` of the innermost loop here: the end of the body,
+/// after its scope's pops. Not used by `repeat`, whose continues go to the condition.
+fn patch_continues(this: &mut Compiler, f: FnRef) -> Catch {
+    let jumps = match this.loops.last_mut() {
+        Some(ctx) => std::mem::take(&mut ctx.continue_jumps),
+        None => return Ok(()),
+    };
+    for idx in jumps {
+        this.patch(f, idx)?;
+    }
+    Ok(())
+}
+
+/// Is the `continue` name at the head of the token stream a statement? It is a plain
+/// identifier in Lua, so it stays one when used like a variable (`continue = 1`,
+/// `continue.x`, `continue(...)`, `continue + 1`).
+fn is_continue_statement(it: &Peekable<Lexer>) -> bool {
+    let mut ahead = it.clone();
+    ahead.next(); // the name itself
+    loop {
+        return match ahead.next() {
+            Some(Ok((Token::Comment, _))) => continue,
+            Some(Ok((t, _))) => !matches!(
+                t,
+                Token::Assign
+                    | Token::Dot
+                    | Token::Colon
+                    | Token::ColonIdentifier(_)
+                    | Token::Comma
+                    | Token::OpenParen
+                    | Token::OpenBracket
+                    | Token::OpenBrace
+                    | Token::StringLiteral(_)
+                    | Token::ArrowFunction
+                    | Token::Op(_)
+                    | Token::AddAssign
+                    | Token::SubAssign
+                    | Token::MultiplyAssign
+                    | Token::DivideAssign
+                    | Token::ModulusAssign
+                    | Token::PowerAssign
+                    | Token::FloorDivideAssign
+                    | Token::ConcatAssign
+            ),
+            _ => true,
+        };
+    }
+}
+
+/// `continue`: drop the current iteration's locals (closing captured ones, exactly
+/// as the body's `end_scope` would) and jump to the end of the body.
+fn continue_statement(this: &mut Compiler, f: FnRef, it: &mut Peekable<Lexer>) -> Catch {
+    devnote!(this it "continue_statement");
+    this.eat(it); // 'continue'
+    let (body_depth, is_repeat) = match this.loops.last() {
+        Some(c) => (c.body_depth, c.is_repeat),
+        None => {
+            return Err(this.error_at(SiltError::InvalidTokenPlacement(Token::Identifier(
+                "continue".into(),
+            ))))
+        }
+    };
+    // `repeat` keeps the body's own locals for its `until` condition; only blocks
+    // nested inside the body are unwound.
+    let keep_depth = if is_repeat { body_depth + 1 } else { body_depth };
+    // Same POPS / CLOSE_UPVALUES runs as `end_scope`, without ending the scope.
+    let mut runs: Vec<(bool, u8)> = vec![];
+    for l in this.locals.iter().rev().take_while(|l| l.depth > keep_depth) {
+        match runs.last_mut() {
+            Some((captured, n)) if *captured == l.is_captured => *n += 1,
+            _ => runs.push((l.is_captured, 1)),
+        }
+    }
+    for (captured, n) in runs {
+        this.emit_at(f, if captured { OpCode::CLOSE_UPVALUES(n) } else { OpCode::POPS(n) });
+    }
+    if is_repeat {
+        let live = this.locals.iter().filter(|l| l.depth == body_depth + 1).count();
+        let nils = this.emit_index(f, OpCode::NILS(0));
+        let idx = this.emit_index(f, OpCode::FORWARD(0));
+        let ctx = this.loops.last_mut().unwrap();
+        ctx.repeat_continues.push((nils, live));
+        ctx.continue_jumps.push(idx);
+    } else {
+        let idx = this.emit_index(f, OpCode::FORWARD(0));
+        this.loops.last_mut().unwrap().continue_jumps.push(idx);
+    }
+    Ok(())
 }
 
 /// Patch every pending `break` to the current position (the loop exit) and pop
@@ -2846,9 +2959,20 @@ fn repeat_statement<'c>(
     this.eat(it); // 'repeat'
     let loop_start = this.get_chunk_size(f);
     begin_loop(this);
+    this.loops.last_mut().unwrap().is_repeat = true;
     begin_scope(this);
     let base = this.local_count;
     build_block_until_then_eat!(this, mc, f, it, Until);
+    // A `continue` lands on the condition. Locals declared after it were never
+    // pushed on that path, so it pads their slots with nil first.
+    if let Some(ctx) = this.loops.last_mut() {
+        let total = this.local_count - base;
+        let pads = std::mem::take(&mut ctx.repeat_continues);
+        for (nils, live) in pads {
+            this.change_code(f, nils, OpCode::NILS((total - live) as u8));
+        }
+    }
+    patch_continues(this, f)?;
     // `until` condition is evaluated with the body's locals still in scope.
     expression(this, mc, f, it, false)?;
     let body_locals = (this.local_count - base) as u8;
@@ -2889,6 +3013,7 @@ fn while_statement<'c>(
     begin_scope(this);
     build_block_until_then_eat!(this, mc, f, it, End);
     end_scope(this, f, false);
+    patch_continues(this, f)?;
     this.emit_rewind(f, loop_start);
     this.patch(f, exit_jump)?;
     end_loop(this, f)?;
@@ -2966,7 +3091,10 @@ fn for_statement<'c>(
         // FORLOOP: one dispatch per iteration fewer. Only when end_scope emitted
         // exactly that op, so whatever jumps to the body end (an `if`'s exit, a
         // `goto` label) lands on FORLOOP at the same index.
-        let emitted_one = this.get_chunk_size(f) == body_end + 1;
+        // A `continue` has already popped its locals and lands on FORLOOP, so the fold
+        // (which makes FORLOOP do the popping) is skipped for loops that use one.
+        let has_continue = this.loops.last().is_some_and(|c| !c.continue_jumps.is_empty());
+        let emitted_one = this.get_chunk_size(f) == body_end + 1 && !has_continue;
         let pop = match f.chunk.code.last() {
             Some(&OpCode::POPS(n)) if emitted_one => {
                 f.chunk.drop_last();
@@ -2978,6 +3106,7 @@ fn for_statement<'c>(
         // Fused loop tail: increment + bound-check + (push loop var & rewind) in one op.
         // It rewinds to the body start (just past FOR_NUMERIC), so the top check runs
         // only once on entry; FORLOOP drives every subsequent iteration.
+        patch_continues(this, f)?;
         this.emit_forloop(f, for_start + 1, pop);
         this.patch(f, for_start)?;
         this.force_stack_pop(f, 3);
@@ -3068,6 +3197,7 @@ fn generic_for_statement<'c>(
     }
     build_block_until_then_eat!(this, mc, f, it, End);
     end_scope(this, f, false); // pop the loop variables each iteration
+    patch_continues(this, f)?;
     this.emit_rewind(f, for_start);
     this.patch(f, for_start)?; // exit lands just past the rewind
     this.force_stack_pop(f, 3); // reclaim iterator/state/control
