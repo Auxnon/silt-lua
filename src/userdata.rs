@@ -762,7 +762,7 @@ impl WeakWrapper {
 
     /// Check if the original UserDataWrapper has been dropped
     pub fn is_dropped(&self) -> bool {
-        self.data.upgrade().is_none()
+        self.data.strong_count() == 0
     }
 
     pub fn downcast_ref<'a, 'b: 'a, T: UserData, F, R>(&'a self, apply: F) -> Result<R, SiltError>
@@ -1386,6 +1386,7 @@ pub mod vm_integration {
 
         // Add to the userdata_stack and get the index
         if let Some(stack) = userdata_stack {
+            prune_before_push(&mut stack.0);
             let index = stack.0.len();
             wrapper.set_stack_index(index);
 
@@ -1394,6 +1395,28 @@ pub mod vm_integration {
             stack.0.push(weak_wrapper);
         };
         wrapper
+    }
+
+    /// Below this many entries the weak list is never pruned.
+    const PRUNE_MIN: usize = 256;
+
+    /// Keep the weak list from growing without bound when the host never calls
+    /// `drain_userdata`: every creation appends a weak handle, and a dead handle still
+    /// pins its userdata's allocation. When the list is full (the push would
+    /// reallocate) the dead handles are dropped instead; if most were alive the list
+    /// is given room to double, so a sweep over `n` entries happens at most once per
+    /// `n / 2` creations (amortised O(1)), and a mostly-dead list gives memory back.
+    fn prune_before_push(list: &mut Vec<WeakWrapper>) {
+        if list.len() < PRUNE_MIN || list.len() < list.capacity() {
+            return;
+        }
+        list.retain(|w| !w.is_dropped());
+        let live = list.len();
+        if live > list.capacity() / 2 {
+            list.reserve(live.max(PRUNE_MIN));
+        } else if live < list.capacity() / 4 {
+            list.shrink_to((live * 2).max(PRUNE_MIN));
+        }
     }
 
     /// Create UserData value and return both it and a weak wrapper, skip storing the wrapper

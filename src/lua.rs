@@ -1608,12 +1608,32 @@ impl<'gc> VM<'gc> {
         self.finish_run(mc, Finish::Chunk, out)
     }
 
-    /// dump all newest userdata as weak references but keep atomic strong references within the lua
-    /// vm. Ideally garbage collected
+    /// Take the weak handles of the userdata created since the last drain (the VM keeps
+    /// the strong references; a handle whose userdata was collected reports
+    /// `is_dropped()`).
+    ///
+    /// A host that never drains does not leak: once the list holds a few hundred
+    /// entries, handles whose userdata has been collected are swept out as new ones
+    /// are added, so it stays proportional to the number of live userdata. A swept
+    /// handle is simply absent from the next drain, and after a sweep
+    /// `UserDataWrapper::stack_index` (the position at creation) no longer matches the
+    /// handle's position in the drained list. Hosts that have no use for the list can
+    /// turn it off with [`set_userdata_tracking`](Self::set_userdata_tracking).
     pub fn drain_userdata(&mut self) -> Vec<WeakWrapper> {
         match &mut self.userdata_stack {
             Some(u) => std::mem::take(&mut u.0),
             None => vec![],
+        }
+    }
+
+    /// Whether `create_userdata` records a weak handle for [`drain_userdata`]
+    /// (on by default). Turning it off drops any handles not yet drained and makes
+    /// creation cheaper; `drain_userdata` then returns nothing.
+    pub fn set_userdata_tracking(&mut self, on: bool) {
+        match (on, &self.userdata_stack) {
+            (true, None) => self.userdata_stack = Some(UDVec(vec![])),
+            (false, Some(_)) => self.userdata_stack = None,
+            _ => {}
         }
     }
 
