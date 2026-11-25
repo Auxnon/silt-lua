@@ -1,4 +1,4 @@
-use std::{borrow::BorrowMut, cell::RefCell, mem::take, ops::DerefMut, rc::Rc};
+use std::{borrow::BorrowMut, cell::RefCell, mem::take, rc::Rc};
 
 use colored::Colorize;
 use gc_arena::{lock::RefLock, Arena, Collect, Gc, Mutation, Rootable};
@@ -3430,6 +3430,27 @@ impl<'gc> VM<'gc> {
                 }
                 OpCode::TABLE_SET { depth } => {
                     let value = self.pop();
+                    // `ud.field = v`: straight to the setter, then drop [ud, key].
+                    if *depth == 1 {
+                        if let Value::UserData(ud) = self.stack[self.stack_count - 2] {
+                            let key = self.stack[self.stack_count - 1];
+                            if let Err(e) = crate::userdata::vm_integration::set_field_key(
+                                self,
+                                &self.userdata_registry,
+                                ep.mc,
+                                &ud.borrow(),
+                                &key,
+                                value,
+                            ) {
+                                break Err(e);
+                            }
+                            self.stack_count -= 2;
+                            self.stack[self.stack_count] = Value::Nil;
+                            self.stack[self.stack_count + 1] = Value::Nil;
+                            ip += 1;
+                            continue;
+                        }
+                    }
                     bubble!(match self.grab(*depth as usize + 1) {
                         // operate_table walks tables and userdata alike and pops
                         // the receiver + its `depth` keys, keeping the stack in
@@ -3485,15 +3506,12 @@ impl<'gc> VM<'gc> {
                         // registry (same lookup as `ud.method`), leaving [method,
                         // receiver] so the userdata is passed as the implicit `self`.
                         Value::UserData(ud) => {
-                            let name = field_key(&key);
-                            let mut mu = (*ud).borrow_mut(ep.mc);
-                            let rud = mu.deref_mut();
-                            match crate::userdata::vm_integration::get_field(
+                            match crate::userdata::vm_integration::get_field_key(
                                 self,
                                 &self.userdata_registry,
                                 ep.mc,
-                                rud,
-                                &name,
+                                &ud.borrow(),
+                                &key,
                             ) {
                                 Ok(v) => v,
                                 Err(e) => break Err(e),
@@ -3509,6 +3527,24 @@ impl<'gc> VM<'gc> {
                     let table_point = self.stack_count - u;
 
                     match &self.stack[table_point] {
+                        // `ud.field`: straight to the getter; the value replaces the
+                        // receiver and the key slot is dropped.
+                        Value::UserData(ud) if *depth == 1 => {
+                            match crate::userdata::vm_integration::get_field_key(
+                                self,
+                                &self.userdata_registry,
+                                ep.mc,
+                                &ud.borrow(),
+                                &self.stack[table_point + 1],
+                            ) {
+                                Ok(v) => {
+                                    self.stack_count = table_point + 1;
+                                    self.stack[table_point] = v;
+                                    self.stack[table_point + 1] = Value::Nil;
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        }
                         Value::Table(_) | Value::UserData(_) => {
                             match self.operate_table(ep, *depth, None) {
                                 Ok(_) => {}
@@ -4139,15 +4175,16 @@ impl<'gc> VM<'gc> {
                                 Value::Table(t) => {
                                     self.meta_newindex_set(ep.mc, *t, key, value)?;
                                 }
+                                // The wrapper holds no `Gc`, and the payload sits behind
+                                // its own lock, so a shared borrow (no write barrier)
+                                // is enough even to set.
                                 Value::UserData(ud) => {
-                                    let name = field_key(&key);
-                                    let mut mu = (*ud).borrow_mut(ep.mc);
-                                    crate::userdata::vm_integration::set_field(
+                                    crate::userdata::vm_integration::set_field_key(
                                         self,
                                         &self.userdata_registry,
                                         ep.mc,
-                                        mu.deref_mut(),
-                                        &name,
+                                        &ud.borrow(),
+                                        &key,
                                         value,
                                     )?;
                                 }
@@ -4159,14 +4196,12 @@ impl<'gc> VM<'gc> {
                             let out = match &current {
                                 Value::Table(t) => self.meta_index_get(ep.mc, *t, &key)?,
                                 Value::UserData(ud) => {
-                                    let name = field_key(&key);
-                                    let mut mu = (*ud).borrow_mut(ep.mc);
-                                    crate::userdata::vm_integration::get_field(
+                                    crate::userdata::vm_integration::get_field_key(
                                         self,
                                         &self.userdata_registry,
                                         ep.mc,
-                                        mu.deref_mut(),
-                                        &name,
+                                        &ud.borrow(),
+                                        &key,
                                     )?
                                 }
                                 v => vector_field(v, &key)?,
@@ -4180,14 +4215,12 @@ impl<'gc> VM<'gc> {
                         // through `__index`, like the final link: `obj.inherited.x`
                         Value::Table(t) => Some(self.meta_index_get(ep.mc, *t, &key)?),
                         Value::UserData(ud) => {
-                            let name = field_key(&key);
-                            let mut mu = (*ud).borrow_mut(ep.mc);
-                            Some(crate::userdata::vm_integration::get_field(
+                            Some(crate::userdata::vm_integration::get_field_key(
                                 self,
                                 &self.userdata_registry,
                                 ep.mc,
-                                mu.deref_mut(),
-                                &name,
+                                &ud.borrow(),
+                                &key,
                             )?)
                         }
                         // a component is a number, so nothing past it can be indexed

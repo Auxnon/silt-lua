@@ -93,5 +93,24 @@ fn benches(c: &mut Criterion) {
     case("ref_table_method_call_1e5", TABLE_METHOD);
 }
 
-criterion_group!(userdata, benches);
+/// Creation with the `drain_userdata` weak list turned off.
+fn untracked(c: &mut Criterion) {
+    c.bench_function("ud_create_drop_untracked_1e5", |b| {
+        b.iter_batched(
+            || {
+                let mut lua = vm();
+                lua.enter(|vm, _| vm.set_userdata_tracking(false));
+                (lua, Compiler::new())
+            },
+            |(mut lua, mut comp)| {
+                let r = lua.run(None, black_box(CREATE), &mut comp);
+                assert!(r.is_ok());
+                (lua, comp)
+            },
+            BatchSize::LargeInput,
+        )
+    });
+}
+
+criterion_group!(userdata, benches, untracked);
 criterion_main!(userdata);

@@ -8,8 +8,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use crate::hash::{FxMap, TypeIdMap};
-use crate::lstr::LuaStr;
+use crate::hash::{FxBuild, FxMap, TypeIdMap};
+use crate::lstr::{hash_str, LuaStr, StrKey};
 
 // use colored::Colorize;
 use gc_arena::{Collect, Gc, Mutation};
@@ -17,7 +17,7 @@ use gc_arena::{Collect, Gc, Mutation};
 use crate::{
     code::OpCode,
     error::SiltError,
-    function::{NativeFunctionRaw, NativeReturn, WrappedFn},
+    function::{NativeFunctionRaw, NativeResult, NativeReturn, WrappedFn},
     lua::VM,
     value::{FromLua, FromLuaMulti, ToLua, Value, Variadic},
 };
@@ -185,22 +185,94 @@ pub trait UserDataMapTraitObj<'gc>: 'gc {
         name: &str,
         value: Value<'gc>,
     ) -> InnerResult<'gc>;
+    /// `get_field` with the name's hash already known (a string constant carries
+    /// it), which is how the VM calls in: no hashing of the name per access.
+    fn get_field_key(
+        &self,
+        vm: &VM<'gc>,
+        mc: &Mutation<'gc>,
+        ud: &UserDataWrapper,
+        key: StrKey<'_>,
+    ) -> InnerResult<'gc>;
+    /// `set_field` with the name's hash already known.
+    fn set_field_key(
+        &self,
+        vm: &VM<'gc>,
+        mc: &Mutation<'gc>,
+        ud: &UserDataWrapper,
+        key: StrKey<'_>,
+        value: Value<'gc>,
+    ) -> InnerResult<'gc>;
+}
+
+/// A userdata method as the VM calls it: `(vm, mc, [self, args…])`.
+type NativeMethod<'gc> =
+    Box<dyn Fn(&mut VM<'gc>, &Mutation<'gc>, &[Value<'gc>]) -> NativeResult<'gc> + 'gc>;
+
+/// A registered member name with its hash (the same hash a `LuaStr` caches, so a
+/// lookup by a script's string constant needs no hashing).
+struct NameKey {
+    hash: u64,
+    name: Box<str>,
+}
+
+impl NameKey {
+    fn new(name: &str) -> Self {
+        NameKey { hash: hash_str(name), name: name.into() }
+    }
+}
+
+impl std::hash::Hash for NameKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+impl PartialEq for NameKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+impl Eq for NameKey {}
+
+impl hashbrown::Equivalent<NameKey> for StrKey<'_> {
+    #[inline]
+    fn equivalent(&self, key: &NameKey) -> bool {
+        // Member names are a few bytes; comparing them inline beats a call to memcmp.
+        self.hash == key.hash
+            && self.s.len() == key.name.len()
+            && self.s.bytes().zip(key.name.bytes()).all(|(a, b)| a == b)
+    }
+}
+
+/// Everything registered under one member name: `ud.name` resolves with a single
+/// lookup whether it is a method, a getter, or both (the method wins).
+struct Member<'gc, T> {
+    method: Option<Value<'gc>>,
+    getter: Option<Box<UserDataGetterFn<'gc, T>>>,
+    setter: Option<Box<UserDataSetterFn<'gc, T>>>,
+}
+
+impl<'gc, T> Default for Member<'gc, T> {
+    fn default() -> Self {
+        Member { method: None, getter: None, setter: None }
+    }
 }
 
 /// Stores methods and fields for a specific UserData type T
 pub struct UserDataTypedMap<'gc, T: UserData + 'gc> {
-    /// Methods as registered; `create_method_function` turns them into
-    /// `method_values` once the registry has a `Mutation` to allocate with.
-    methods: FxMap<Box<str>, UserDataMethodClosure<'gc>>,
-    /// `ud:m()` / `ud.m` resolve here: one `Value::NativeFunction` per method,
-    /// allocated once at registration. The old getter built a fresh
-    /// `Gc<WrappedFn>` on every lookup, i.e. a GC allocation per method call.
-    method_values: FxMap<Box<str>, Value<'gc>>,
+    /// Methods as registered, already in the native-call ABI (one dynamic call per
+    /// invocation); `create_method_function` turns them into callable values once
+    /// the registry has a `Mutation` to allocate with.
+    methods: FxMap<Box<str>, NativeMethod<'gc>>,
+    /// `ud.name`, `ud.name = v` and `ud:name()` all resolve here. A method is one
+    /// `Value::NativeFunction` allocated once at registration (the old getter built a
+    /// fresh `Gc<WrappedFn>` on every lookup, i.e. a GC allocation per method call).
+    members: hashbrown::HashMap<NameKey, Member<'gc, T>, FxBuild>,
     // Keyed by `MetaMethod::as_ind()`; a Vec was indexed sparsely (e.g. index 25)
     // which panicked on insert into an empty Vec.
     meta_methods: HashMap<usize, UserDataMethodClosure<'gc>>,
-    getters: FxMap<Box<str>, Box<UserDataGetterFn<'gc, T>>>,
-    setters: FxMap<Box<str>, Box<UserDataSetterFn<'gc, T>>>,
     _phantom: PhantomData<T>,
 }
 
@@ -208,18 +280,17 @@ impl<'gc, T: UserData + 'static> UserDataTypedMap<'gc, T> {
     pub fn new() -> Self {
         Self {
             methods: FxMap::default(),
-            method_values: FxMap::default(),
+            members: hashbrown::HashMap::default(),
             meta_methods: HashMap::new(),
-            getters: FxMap::default(),
-            setters: FxMap::default(),
             _phantom: PhantomData,
         }
     }
 
     pub fn to_string(&self) -> String {
-        self.getters
-            .keys()
-            .map(|s| &**s)
+        self.members
+            .iter()
+            .filter(|(_, m)| m.getter.is_some())
+            .map(|(k, _)| &*k.name)
             .collect::<Vec<&str>>()
             .join(",")
     }
@@ -262,16 +333,17 @@ impl<'gc, T: UserData + 'static> UserDataTypedMap<'gc, T> {
 
     /// Turn each registered method into a callable `Value`, allocated once here.
     pub fn create_method_function(&mut self, mc: &Mutation<'gc>) {
-        for (name, native_fn) in self.methods.drain() {
-            // wrap the single-value userdata method closure into the native ABI
-            let raw = NativeFunctionRaw {
-                func: Box::new(move |vm, mc, args| {
-                    Ok(NativeReturn::Single(native_fn(vm, mc, args)?))
-                }),
-            };
+        for (name, native_fn) in std::mem::take(&mut self.methods) {
+            let raw = NativeFunctionRaw { func: native_fn };
             let value = Value::NativeFunction(Gc::new(mc, WrappedFn::new(Rc::new(raw))));
-            self.method_values.insert(name, value);
+            self.member(&name).method = Some(value);
         }
+    }
+}
+
+impl<'gc, T: UserData + 'static> UserDataTypedMap<'gc, T> {
+    fn member(&mut self, name: &str) -> &mut Member<'gc, T> {
+        self.members.entry(NameKey::new(name)).or_default()
     }
 }
 
@@ -326,8 +398,10 @@ impl<'gc, T: UserData + 'static> UserDataMapTraitObj<'gc> for UserDataTypedMap<'
     }
 
     fn trace(&self, cc: &gc_arena::Collection) {
-        for v in self.method_values.values() {
-            v.trace(cc);
+        for m in self.members.values() {
+            if let Some(v) = &m.method {
+                v.trace(cc);
+            }
         }
     }
 
@@ -338,20 +412,53 @@ impl<'gc, T: UserData + 'static> UserDataMapTraitObj<'gc> for UserDataTypedMap<'
         ud: &UserDataWrapper,
         name: &str,
     ) -> InnerResult<'gc> {
-        // Methods shadow same-named getters (they used to be inserted into the
-        // getter map after the fields, overwriting).
-        if let Some(m) = self.method_values.get(name) {
-            return Ok(m.clone());
+        self.get_field_key(vm, mc, ud, StrKey::new(name))
+    }
+
+    #[inline]
+    fn get_field_key(
+        &self,
+        vm: &VM<'gc>,
+        mc: &Mutation<'gc>,
+        ud: &UserDataWrapper,
+        key: StrKey<'_>,
+    ) -> InnerResult<'gc> {
+        if let Some(member) = self.members.get(&key) {
+            // Methods shadow same-named getters (they used to be inserted into the
+            // getter map after the fields, overwriting).
+            if let Some(m) = member.method {
+                return Ok(m);
+            }
+            if let Some(getter_fn) = &member.getter {
+                if let Ok(d) = ud.data.lock() {
+                    return match ud.typed_ref::<T>(&*d) {
+                        Some(typed_ud) => getter_fn(vm, mc, typed_ud),
+                        None => Err(SiltError::UDBadCall),
+                    };
+                }
+            }
         }
-        if let Some(getter_fn) = self.getters.get(name) {
-            if let Ok(d) = ud.data.lock() {
-                return match d.downcast_ref() {
-                    Some(typed_ud) => getter_fn(vm, mc, typed_ud),
+        Err(SiltError::UDNoFieldGet)
+    }
+
+    #[inline]
+    fn set_field_key(
+        &self,
+        vm: &VM<'gc>,
+        mc: &Mutation<'gc>,
+        ud: &UserDataWrapper,
+        key: StrKey<'_>,
+        value: Value<'gc>,
+    ) -> InnerResult<'gc> {
+        if let Some(setter_fn) = self.members.get(&key).and_then(|m| m.setter.as_ref()) {
+            if let Ok(mut d) = ud.data.lock() {
+                return match ud.typed_mut::<T>(&mut *d) {
+                    Some(typed_ud) => setter_fn(vm, mc, typed_ud, value),
                     None => Err(SiltError::UDBadCall),
                 };
             }
         }
-        Err(SiltError::UDNoFieldGet)
+        Err(SiltError::UDNoFieldSet)
     }
 
     fn set_field(
@@ -362,21 +469,14 @@ impl<'gc, T: UserData + 'static> UserDataMapTraitObj<'gc> for UserDataTypedMap<'
         name: &str,
         value: Value<'gc>,
     ) -> InnerResult<'gc> {
-        if let Some(setter_fn) = self.setters.get(name) {
-            if let Ok(mut d) = ud.data.lock() {
-                return match d.downcast_mut() {
-                    Some(typed_ud) => setter_fn(vm, mc, typed_ud, value),
-                    None => Err(SiltError::UDBadCall),
-                };
-            }
-        }
-        Err(SiltError::UDNoFieldSet)
+        self.set_field_key(vm, mc, ud, StrKey::new(name), value)
     }
 }
 
 /// Type-erased container for UserData methods
 pub struct UserDataMap<'gc> {
     type_name: &'static str,
+    type_id: TypeId,
     data: Box<dyn UserDataMapTraitObj<'gc> + 'gc>,
 }
 
@@ -384,6 +484,7 @@ impl<'gc> UserDataMap<'gc> {
     pub fn new<T: UserData + 'static>(methods: UserDataTypedMap<'gc, T>) -> Self {
         Self {
             type_name: T::type_name(),
+            type_id: TypeId::of::<T>(),
             data: Box::new(methods),
         }
     }
@@ -439,6 +540,31 @@ impl<'gc> UserDataMap<'gc> {
         value: Value<'gc>,
     ) -> InnerResult<'gc> {
         self.data.set_field(vm, mc, ud, name, value)
+    }
+
+    /// [`get_field`](Self::get_field) by a name whose hash is already known.
+    #[inline]
+    pub fn get_field_key(
+        &self,
+        vm: &VM<'gc>,
+        mc: &Mutation<'gc>,
+        ud: &UserDataWrapper,
+        key: StrKey<'_>,
+    ) -> InnerResult<'gc> {
+        self.data.get_field_key(vm, mc, ud, key)
+    }
+
+    /// [`set_field`](Self::set_field) by a name whose hash is already known.
+    #[inline]
+    pub fn set_field_key(
+        &self,
+        vm: &VM<'gc>,
+        mc: &Mutation<'gc>,
+        ud: &UserDataWrapper,
+        key: StrKey<'_>,
+        value: Value<'gc>,
+    ) -> InnerResult<'gc> {
+        self.data.set_field_key(vm, mc, ud, key, value)
     }
 }
 
@@ -532,7 +658,7 @@ impl<'gc, T: UserData + 'static> UserDataMethods<'gc, T> for UserDataTypedMap<'g
     {
         self.methods.insert(
             name.into(),
-            Rc::new(move |vm, mc, args| {
+            Box::new(move |vm, mc, args| {
                 let res = if let Some(ud_val) = args.first() {
                     match ud_val.apply_userdata_mut::<T, _, R>(mc, |ud| {
                         let method_args = &args[1..];
@@ -546,7 +672,7 @@ impl<'gc, T: UserData + 'static> UserDataMethods<'gc, T> for UserDataTypedMap<'g
                     //first value not userdata, should fail? or only if REQUIRED? TODO
                     closure.call_method(vm, mc, None, args)?
                 };
-                R::to_lua(res, vm, mc)
+                Ok(NativeReturn::Single(R::to_lua(res, vm, mc)?))
             }),
         );
         //     if let Some(Value::UserData(ud_ref)) = args.get(0) {
@@ -581,7 +707,7 @@ impl<'gc, T: UserData + 'static> UserDataMethods<'gc, T> for UserDataTypedMap<'g
     {
         self.methods.insert(
             name.into(),
-            Rc::new(move |vm, mc, args| {
+            Box::new(move |vm, mc, args| {
                 let res = if let Some(ud_val) = args.first() {
                     match ud_val.apply_userdata_mut::<T, _, R>(mc, |ud| {
                         let method_args = &args[1..];
@@ -595,7 +721,7 @@ impl<'gc, T: UserData + 'static> UserDataMethods<'gc, T> for UserDataTypedMap<'g
                     //first value not userdata, should fail? or only if REQUIRED? TODO
                     closure.call_method(vm, mc, None, args)?
                 };
-                R::to_lua(res, vm, mc)
+                Ok(NativeReturn::Single(R::to_lua(res, vm, mc)?))
             }),
         );
     }
@@ -610,7 +736,7 @@ impl<'gc, T: UserData + 'static> UserDataFields<'gc, T> for UserDataTypedMap<'gc
         // println!("add getter {}", name);
         let func: Box<UserDataGetterFn<T>> =
             Box::new(move |vm, mc, ud| R::to_lua(closure(vm, mc, ud), vm, mc));
-        self.getters.insert(name.into(), func);
+        self.member(name).getter = Some(func);
     }
 
     fn add_field_method_set<F, V, R>(&mut self, name: &str, closure: F)
@@ -623,7 +749,7 @@ impl<'gc, T: UserData + 'static> UserDataFields<'gc, T> for UserDataTypedMap<'gc
         let func: Box<UserDataSetterFn<T>> = Box::new(move |vm, mc, ud, arg| {
             R::to_lua(closure(vm, mc, ud, V::from_lua(&arg, vm, mc)?), vm, mc)
         });
-        self.setters.insert(name.into(), func);
+        self.member(name).setter = Some(func);
     }
 }
 
@@ -675,7 +801,21 @@ impl<'gc> UserDataRegistry<'gc> {
     /// pass-through hash and a `Vec` index.
     #[inline]
     pub fn get_map_for(&self, ud: &UserDataWrapper) -> Option<&UserDataMap<'gc>> {
-        self.by_type.get(&ud.type_id).map(|&i| &self.maps[i])
+        // A userdata remembers its type's slot in the registry that created it; the
+        // type check covers one made elsewhere (`UserDataWrapper::new`, another VM).
+        match self.maps.get(ud.map_slot as usize) {
+            Some(m) if m.type_id == ud.type_id => Some(m),
+            _ => self.by_type.get(&ud.type_id).map(|&i| &self.maps[i]),
+        }
+    }
+
+    /// The slot of `T`'s map, registering the type first if needed.
+    fn slot<T: UserData>(&mut self, mc: &Mutation<'gc>) -> u32 {
+        if let Some(&i) = self.by_type.get(&TypeId::of::<T>()) {
+            return i as u32;
+        }
+        self.register::<T>(mc);
+        (self.maps.len() - 1) as u32
     }
 
     /// Methods/fields by `type_name()`. Linear over registered types; kept for
@@ -711,7 +851,12 @@ pub struct UserDataWrapper {
     type_name: &'static str,
     // Index in the VM's userdata_stack
     stack_index: Option<usize>,
+    /// Index of this type's map in the creating VM's registry (`NO_SLOT` if unknown).
+    map_slot: u32,
 }
+
+/// `map_slot` of a wrapper that was not created through a registry.
+const NO_SLOT: u32 = u32::MAX;
 
 pub struct WeakWrapper {
     data: Weak<Mutex<dyn Any + Send>>,
@@ -720,6 +865,8 @@ pub struct WeakWrapper {
     type_name: &'static str,
     // Index in the VM's userdata_stack
     stack_index: Option<usize>,
+    /// Index of this type's map in the creating VM's registry (`NO_SLOT` if unknown).
+    map_slot: u32,
 }
 
 impl WeakWrapper {
@@ -731,6 +878,7 @@ impl WeakWrapper {
             type_id: wrapper.type_id,
             type_name: wrapper.type_name,
             stack_index: wrapper.stack_index,
+            map_slot: wrapper.map_slot,
         }
     }
 
@@ -752,6 +900,7 @@ impl WeakWrapper {
             type_id: self.type_id,
             type_name: self.type_name,
             stack_index: self.stack_index,
+            map_slot: self.map_slot,
         })
     }
 
@@ -816,6 +965,30 @@ impl UserDataWrapper {
             type_id: TypeId::of::<T>(),
             type_name,
             stack_index: None,
+            map_slot: NO_SLOT,
+        }
+    }
+
+    /// The data as a `T`, given the locked payload. `type_id` is fixed at
+    /// construction to the type the data was built from, so comparing it replaces
+    /// `Any::downcast_ref`'s call through the vtable.
+    #[inline]
+    fn typed_ref<'a, T: UserData>(&self, data: &'a (dyn Any + Send)) -> Option<&'a T> {
+        if self.type_id == TypeId::of::<T>() {
+            // SAFETY: `data` is this wrapper's payload and `type_id` names its type.
+            Some(unsafe { &*(data as *const (dyn Any + Send) as *const T) })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn typed_mut<'a, T: UserData>(&self, data: &'a mut (dyn Any + Send)) -> Option<&'a mut T> {
+        if self.type_id == TypeId::of::<T>() {
+            // SAFETY: as in `typed_ref`.
+            Some(unsafe { &mut *(data as *mut (dyn Any + Send) as *mut T) })
+        } else {
+            None
         }
     }
 
@@ -887,7 +1060,7 @@ impl UserDataWrapper {
         F: FnOnce(&mut T) -> Result<R, SiltError>,
     {
         let mut i = Self::to_silt(self.data.lock(), SiltError::UDNoMap)?;
-        let ud = (*i).downcast_mut::<T>().ok_or(SiltError::UDBadCall)?;
+        let ud = self.typed_mut::<T>(&mut *i).ok_or(SiltError::UDBadCall)?;
         apply(ud)
     }
 
@@ -896,7 +1069,7 @@ impl UserDataWrapper {
         F: FnOnce(&T) -> Result<R, SiltError>,
     {
         let i = Self::to_silt(self.data.lock(), SiltError::UDNoMap)?;
-        let ud = (*i).downcast_ref::<T>().ok_or(SiltError::UDBadCall)?;
+        let ud = self.typed_ref::<T>(&*i).ok_or(SiltError::UDBadCall)?;
         apply(ud)
     }
 
@@ -905,7 +1078,7 @@ impl UserDataWrapper {
         F: FnOnce(&T) -> Result<R, SiltError>,
     {
         let i = Self::to_silt(self.data.lock(), SiltError::UDNoMap)?;
-        let ud = (*i).downcast_ref::<T>().ok_or(SiltError::UDBadCall)?;
+        let ud = self.typed_ref::<T>(&*i).ok_or(SiltError::UDBadCall)?;
         apply(ud)
 
         // Ok(Value::Nil)
@@ -936,6 +1109,7 @@ impl Clone for UserDataWrapper {
             type_id: self.type_id,
             type_name: self.type_name,
             stack_index: self.stack_index,
+            map_slot: self.map_slot,
         }
     }
 }
@@ -1379,10 +1553,11 @@ pub mod vm_integration {
         data: T,
         userdata_stack: &mut Option<UDVec>,
     ) -> UserDataWrapper {
-        register_userdata::<T>(reg, mc);
+        let slot = reg.slot::<T>(mc);
 
         // Create the UserData wrapper
         let mut wrapper = UserDataWrapper::new(data);
+        wrapper.map_slot = slot;
 
         // Add to the userdata_stack and get the index
         if let Some(stack) = userdata_stack {
@@ -1425,19 +1600,15 @@ pub mod vm_integration {
         mc: &Mutation<'gc>,
         data: T,
     ) -> (UserDataWrapper, WeakWrapper) {
-        register_userdata::<T>(reg, mc);
+        let slot = reg.slot::<T>(mc);
 
         // Create the UserData wrapper
-        let wrapper = UserDataWrapper::new(data);
+        let mut wrapper = UserDataWrapper::new(data);
+        wrapper.map_slot = slot;
 
         // Create a weak wrapper and store it in the stack
         let weak_wrapper = WeakWrapper::from_wrapper(&wrapper);
         (wrapper, weak_wrapper)
-    }
-
-    fn register_userdata<'gc, T: UserData>(reg: &mut UserDataRegistry<'gc>, mc: &Mutation<'gc>) {
-        // `register` is a no-op for an already-registered type
-        reg.register::<T>(mc);
     }
 
     /// Create a new UserData value
@@ -1510,6 +1681,47 @@ pub mod vm_integration {
     ) -> Result<Value<'gc>, SiltError> {
         match reg.get_map_for(userdata) {
             Some(map) => map.get_field(vm, mc, userdata, field_name),
+            None => Err(SiltError::UDNoMap),
+        }
+    }
+
+    /// The lookup key for a field access: a string key brings its cached hash.
+    #[inline]
+    fn with_key<'gc, R>(key: &Value<'gc>, f: impl FnOnce(StrKey<'_>) -> R) -> R {
+        match key {
+            Value::String(s) => f(StrKey { s: s.as_str(), hash: s.key_hash() }),
+            other => f(StrKey::new(&other.pure_string())),
+        }
+    }
+
+    /// [`get_field`] as the VM uses it: keyed by the script value (no hashing of a
+    /// string constant's name) and through a shared borrow of the wrapper.
+    #[inline]
+    pub fn get_field_key<'gc>(
+        vm: &VM<'gc>,
+        reg: &UserDataRegistry<'gc>,
+        mc: &Mutation<'gc>,
+        userdata: &UserDataWrapper,
+        key: &Value<'gc>,
+    ) -> Result<Value<'gc>, SiltError> {
+        match reg.get_map_for(userdata) {
+            Some(map) => with_key(key, |k| map.get_field_key(vm, mc, userdata, k)),
+            None => Err(SiltError::UDNoMap),
+        }
+    }
+
+    /// [`set_field`] as the VM uses it; see [`get_field_key`].
+    #[inline]
+    pub fn set_field_key<'gc>(
+        vm: &VM<'gc>,
+        reg: &UserDataRegistry<'gc>,
+        mc: &Mutation<'gc>,
+        userdata: &UserDataWrapper,
+        key: &Value<'gc>,
+        value: Value<'gc>,
+    ) -> Result<Value<'gc>, SiltError> {
+        match reg.get_map_for(userdata) {
+            Some(map) => with_key(key, |k| map.set_field_key(vm, mc, userdata, k, value)),
             None => Err(SiltError::UDNoMap),
         }
     }
