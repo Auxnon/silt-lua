@@ -742,6 +742,8 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "error",
     "pcall",
     "select",
+    "rawget",
+    "rawset",
     "next",
     "pairs",
     "ipairs",
@@ -1215,6 +1217,11 @@ pub struct VM<'gc> {
     userdata_stack: Option<UDVec>,
     /// Used to quickly run in-VM functions externally
     external_functions: Vec<Gc<'gc, FunctionObject<'gc>>>,
+    /// Set by `run_closure` for the loop it is about to start: hand the result back
+    /// as a real `Value` in `raw_result` instead of converting it to an `ExVal`.
+    raw_return: bool,
+    /// The value returned by the last nested run that asked for `raw_return`.
+    raw_result: Value<'gc>,
     /// Snippets: the value the last root `RETURN` produced (so a closure a script returns can
     /// be extracted — `ExVal` has no function form).
     #[cfg(feature = "snippets")]
@@ -1268,6 +1275,11 @@ const STACK_HEADROOM: usize = 256;
 /// Hard cap on stack height; a call past this is a `StackOverflow` error rather
 /// than unbounded growth (PUC-Lua's LUAI_MAXSTACK is the same figure).
 const MAX_STACK: usize = 1_000_000;
+/// How deep interpreter loops may nest (a native or metamethod calling back into a
+/// script function starts a new loop on the Rust stack). Each level costs roughly
+/// 40 KB of stack in a debug build (the unoptimized dispatch loop's frame) and under
+/// 10 KB optimized, so these stay well inside a 2 MB thread stack.
+const MAX_NESTED_RUNS: u32 = if cfg!(debug_assertions) { 24 } else { 64 };
 
 /// Per-run context threaded through the interpreter: the GC mutation handle.
 pub(crate) struct Ephemeral<'a, 'g> {
@@ -1348,6 +1360,8 @@ impl<'gc> VM<'gc> {
             userdata_registry: UserDataRegistry::new(),
             userdata_stack: Some(UDVec(vec![])),
             external_functions: vec![],
+            raw_return: false,
+            raw_result: Value::Nil,
             #[cfg(feature = "snippets")]
             last_return: None,
             #[cfg(feature = "snippets")]
@@ -1854,12 +1868,29 @@ impl<'gc> VM<'gc> {
     /// current stack top, leaving the caller's stack and frames intact. Shared by
     /// [`call_protected`](Self::call_protected) and [`call_global`](Self::call_global);
     /// returns the full `ErrorOut` so callers that report errors keep the location.
+    ///
+    /// With `raw` the result is left in `self.raw_result` as a real `Value` (and the
+    /// returned `ExVal` is nil): a table, function or userdata keeps its identity.
     fn run_closure(
         &mut self,
         mc: &Mutation<'gc>,
         c: Gc<'gc, Closure<'gc>>,
         args: &[Value<'gc>],
+        raw: bool,
     ) -> Result<ExVal, ErrorOut> {
+        // Each nested loop is a Rust stack frame; bound them like Lua's C-call limit
+        // so runaway re-entry (`f = function() pcall(f) end`) is an error, not a crash.
+        if self.depth >= MAX_NESTED_RUNS {
+            return Err(ErrorOut {
+                errors: vec![ErrorTuple {
+                    code: SiltError::StackOverflow,
+                    location: (0, 0),
+                    end: None,
+                }],
+                source: None,
+                source_index: crate::error::SOURCE_INDEX_UNKNOWN,
+            });
+        }
         // The nested run starts exactly where the outer `ep` points (the
         // ep.ip == stack[stack_count] invariant), so it cannot disturb the
         // caller's live values below this point.
@@ -1916,7 +1947,9 @@ impl<'gc> VM<'gc> {
         // the running function for the duration, then restore.
         let saved_body = self.body;
         self.body = c.function;
+        self.raw_return = raw;
         let result = self.process(&mut ep, vec![frame]);
+        self.raw_return = false;
         self.body = saved_body;
         // Reclaim everything the protected run left above the entry point and
         // close any upvalues it opened, on both success and failure.
@@ -1932,8 +1965,8 @@ impl<'gc> VM<'gc> {
         args: &[Value<'gc>],
     ) -> Result<Value<'gc>, SiltError> {
         match func {
-            Value::Closure(c) => match self.run_closure(mc, c, args) {
-                Ok(ex) => ex.into_value(self, mc),
+            Value::Closure(c) => match self.run_closure(mc, c, args, true) {
+                Ok(_) => Ok(std::mem::take(&mut self.raw_result)),
                 Err(mut eo) => Err(eo
                     .errors
                     .pop()
@@ -1987,7 +2020,7 @@ impl<'gc> VM<'gc> {
         // empty afterwards whatever the outcome.
         self.stack_count = 0;
         let out = match func {
-            Value::Closure(c) => self.run_closure(mc, c, &args),
+            Value::Closure(c) => self.run_closure(mc, c, &args, false),
             Value::NativeFunction(nf) => match nf.f.call(self, mc, &args) {
                 Ok(_) => Ok(ExVal::Nil),
                 Err(e) => Err(err(e)),
@@ -2075,6 +2108,8 @@ impl<'gc> VM<'gc> {
         let mut step_count = 0;
         // Only the outermost loop of a `Lua`-driven run may park itself.
         let may_pause = self.yieldable && self.depth == 1;
+        // Applies to this loop only, not to loops nested inside it.
+        let raw_return = std::mem::take(&mut self.raw_return);
         let mut paused = false;
         // After an allocating instruction: if the collector is owed enough work, step
         // past it, park the frames and return so `Lua::drive` can collect and resume.
@@ -2144,6 +2179,10 @@ impl<'gc> VM<'gc> {
                         #[cfg(feature = "snippets")]
                         {
                             self.last_return = Some(out.clone());
+                        }
+                        if raw_return {
+                            self.raw_result = out;
+                            return Ok(ExVal::Nil);
                         }
                         return Ok(out.into());
                     }
@@ -3403,7 +3442,10 @@ impl<'gc> VM<'gc> {
                     let key = Self::get_chunk(&frame).get_constant(*constant);
                     let receiver = self.peek().clone();
                     let method = match &receiver {
-                        Value::Table(t) => Self::meta_index_get(*t, &key),
+                        Value::Table(t) => match self.meta_index_get(ep.mc, *t, &key) {
+                            Ok(v) => v,
+                            Err(e) => break Err(e),
+                        },
                         // Strings dispatch methods through the `string` library
                         // (Lua's string metatable: `("x"):upper()` == string.upper("x")).
                         Value::String(_) => match self.string_lib {
@@ -3497,7 +3539,10 @@ impl<'gc> VM<'gc> {
                 OpCode::TABLE_GET_BY_CONSTANT { constant } => {
                     let key = *Self::get_chunk(&frame).get_constant(*constant);
                     match *self.peek() {
-                        Value::Table(t) => *self.peek_mut() = Self::meta_index_get(t, &key),
+                        Value::Table(t) => match self.meta_index_get(ep.mc, t, &key) {
+                            Ok(v) => *self.peek_mut() = v,
+                            Err(e) => break Err(e),
+                        },
                         #[cfg(feature = "vector")]
                         v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_)) => {
                             match vector_field(&v, &key) {
@@ -3980,23 +4025,61 @@ impl<'gc> VM<'gc> {
     /// `__index` would require invoking a closure mid-lookup and is not yet handled
     /// here — such a key resolves to `Nil` for now.
     fn meta_index_get(
+        &mut self,
+        mc: &Mutation<'gc>,
         mut current: Gc<'gc, RefLock<Table<'gc>>>,
         key: &Value<'gc>,
-    ) -> Value<'gc> {
+    ) -> Result<Value<'gc>, SiltError> {
         // Bound the metatable chain to avoid spinning on a cyclic `__index`.
         for _ in 0..100 {
             let raw = current.borrow().get_value(key);
             if !matches!(raw, Value::Nil) {
-                return raw;
+                return Ok(raw);
             }
             // Bind before matching so the table borrow releases before we reassign.
             let next = current.borrow().meta_index();
             match next {
                 Some(Value::Table(idx)) => current = idx,
-                _ => return Value::Nil,
+                // `__index = function(t, k) … end`: called with the table whose lookup
+                // missed and the key; its first result is the value.
+                Some(f @ (Value::Closure(_) | Value::NativeFunction(_))) => {
+                    return self.call_protected(mc, f, &[Value::Table(current), *key]);
+                }
+                _ => return Ok(Value::Nil),
             }
         }
-        Value::Nil
+        Ok(Value::Nil)
+    }
+
+    /// `t[key] = value` honouring `__newindex`: when `key` is absent from `t` and its
+    /// metatable has a `__newindex`, a function is called as `f(t, key, value)` and a
+    /// table receives the assignment instead (itself subject to its own `__newindex`).
+    fn meta_newindex_set(
+        &mut self,
+        mc: &Mutation<'gc>,
+        mut current: Gc<'gc, RefLock<Table<'gc>>>,
+        key: Value<'gc>,
+        value: Value<'gc>,
+    ) -> Result<(), SiltError> {
+        for _ in 0..100 {
+            let handler = {
+                let t = current.borrow();
+                match t.meta_newindex() {
+                    Some(h) if matches!(t.get_value(&key), Value::Nil) => Some(h),
+                    _ => None,
+                }
+            };
+            match handler {
+                Some(Value::Table(next)) => current = next,
+                Some(f @ (Value::Closure(_) | Value::NativeFunction(_))) => {
+                    self.call_protected(mc, f, &[Value::Table(current), key, value])?;
+                    return Ok(());
+                }
+                _ => break,
+            }
+        }
+        current.borrow_mut(mc).set(key, value);
+        Ok(())
     }
 
     fn operate_table(
@@ -4034,7 +4117,7 @@ impl<'gc> VM<'gc> {
                         Some(value) => {
                             match &current {
                                 Value::Table(t) => {
-                                    (*t).borrow_mut(ep.mc).set(key, value);
+                                    self.meta_newindex_set(ep.mc, *t, key, value)?;
                                 }
                                 Value::UserData(ud) => {
                                     let name = field_key(&key);
@@ -4054,7 +4137,7 @@ impl<'gc> VM<'gc> {
                         }
                         None => {
                             let out = match &current {
-                                Value::Table(t) => Self::meta_index_get(*t, &key),
+                                Value::Table(t) => self.meta_index_get(ep.mc, *t, &key)?,
                                 Value::UserData(ud) => {
                                     let name = field_key(&key);
                                     let mut mu = (*ud).borrow_mut(ep.mc);
@@ -4074,7 +4157,8 @@ impl<'gc> VM<'gc> {
                     return Ok(());
                 } else {
                     let check = match &current {
-                        Value::Table(t) => t.borrow().getr(&key).cloned(),
+                        // through `__index`, like the final link: `obj.inherited.x`
+                        Value::Table(t) => Some(self.meta_index_get(ep.mc, *t, &key)?),
                         Value::UserData(ud) => {
                             let name = field_key(&key);
                             let mut mu = (*ud).borrow_mut(ep.mc);
@@ -4268,6 +4352,8 @@ impl<'gc> VM<'gc> {
         self.register_native_function(mc, "error", crate::standard::error);
         self.register_native_multi_function(mc, "pcall", crate::standard::lua_pcall);
         self.register_native_multi_function(mc, "select", crate::standard::lua_select);
+        self.register_native_function(mc, "rawget", crate::standard::rawget);
+        self.register_native_function(mc, "rawset", crate::standard::rawset);
         self.register_native_multi_function(mc, "next", crate::standard::lua_next);
         self.register_native_multi_function(mc, "pairs", crate::standard::lua_pairs);
         self.register_native_multi_function(mc, "ipairs", crate::standard::lua_ipairs);

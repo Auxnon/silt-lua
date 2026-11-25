@@ -507,6 +507,33 @@ pub fn error<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> In
 // Iteration: next / pairs / ipairs (multi-return)
 // ============================================================================
 
+/// `rawget(t, k)` — `t[k]` without consulting `__index`.
+pub fn rawget<'lua>(
+    _: &mut VM<'lua>,
+    _: &Mutation<'lua>,
+    (t, k): (Value<'lua>, Value<'lua>),
+) -> InnerResult<'lua> {
+    match t {
+        Value::Table(t) => Ok(t.borrow().get_value(&k)),
+        _ => Err(SiltError::Custom("bad argument #1 to 'rawget' (table expected)".into())),
+    }
+}
+
+/// `rawset(t, k, v)` — `t[k] = v` without consulting `__newindex`; returns `t`.
+pub fn rawset<'lua>(
+    _: &mut VM<'lua>,
+    mc: &Mutation<'lua>,
+    (t, k, v): (Value<'lua>, Value<'lua>, Value<'lua>),
+) -> InnerResult<'lua> {
+    match t {
+        Value::Table(tb) => {
+            tb.borrow_mut(mc).set(k, v);
+            Ok(t)
+        }
+        _ => Err(SiltError::Custom("bad argument #1 to 'rawset' (table expected)".into())),
+    }
+}
+
 /// `next(t [,k])` — stateless step over a table; returns the next key/value, or
 /// a single `nil` when exhausted.
 pub fn lua_next<'lua>(

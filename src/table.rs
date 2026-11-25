@@ -626,6 +626,19 @@ impl<'v> Table<'v> {
         None
     }
 
+    /// The raw `__newindex` metafield (a table or a function), if any. Tables without
+    /// a metatable — nearly all of them — answer from the `meta` check alone.
+    #[inline]
+    pub fn meta_newindex(&self) -> Option<Value<'v>> {
+        if let Some(Value::Table(mt)) = &self.meta {
+            let v = mt.borrow().get_str("__newindex").copied().unwrap_or_default();
+            if !matches!(v, Value::Nil) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
     pub fn by_meta_method(&self, method: MetaMethod) -> Result<Value<'v>, SiltError> {
         if let Some(Value::Table(t)) = &self.meta {
             if let Some(func) = t
