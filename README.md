@@ -66,7 +66,7 @@ The REPL lives in the `cli/` package (`cli/src/repl/`) with its dependencies (`r
 
 ## WebAssembly
 
-A simple wasm module example can be compiled via wasm-pack. Print calls a global jprintln function if one exists. A live example can be viewed at [MakeAvoy.com](https://MakeAvoy.com/#code)
+A simple wasm module example can be compiled via wasm-pack. Print calls a global jprintln function if one exists. The standard library builds and runs on `wasm32-unknown-unknown` without the `wasm` feature too: there `clock()` returns 0 (it reads JavaScript's `Date.now()` with the feature) and `print` goes nowhere, so an embedder supplies its own by registering natives of the same names after loading the standard library: `lua.enter(|vm, mc| vm.register_native_function(mc, "clock", my_clock))`. A live example can be viewed at [MakeAvoy.com](https://MakeAvoy.com/#code)
 
 ## Optional Additions (feature flags)
 
