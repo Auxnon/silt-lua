@@ -608,6 +608,11 @@ impl<'v> Table<'v> {
         self.meta = Some(metatable);
     }
 
+    #[inline]
+    pub fn has_metatable(&self) -> bool {
+        self.meta.is_some()
+    }
+
     pub fn get_metatable(&self) -> Value<'v> {
         self.meta.clone().unwrap_or(Value::Nil)
     }

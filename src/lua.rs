@@ -3430,8 +3430,21 @@ impl<'gc> VM<'gc> {
                 }
                 OpCode::TABLE_SET { depth } => {
                     let value = self.pop();
-                    // `ud.field = v`: straight to the setter, then drop [ud, key].
+                    // The common single-key forms skip `operate_table`'s chain walk.
                     if *depth == 1 {
+                        // `t.k = v` / `t[k] = v` on a table with no metatable (so no
+                        // `__newindex` to consult): store, then drop [t, key].
+                        if let Value::Table(t) = self.stack[self.stack_count - 2] {
+                            if !t.borrow().has_metatable() {
+                                let key = take(&mut self.stack[self.stack_count - 1]);
+                                t.borrow_mut(ep.mc).set(key, value);
+                                self.stack_count -= 2;
+                                self.stack[self.stack_count] = Value::Nil;
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                        // `ud.field = v`: straight to the setter, then drop [ud, key].
                         if let Value::UserData(ud) = self.stack[self.stack_count - 2] {
                             let key = self.stack[self.stack_count - 1];
                             if let Err(e) = crate::userdata::vm_integration::set_field_key(
@@ -3546,6 +3559,28 @@ impl<'gc> VM<'gc> {
                             }
                         }
                         Value::Table(_) | Value::UserData(_) => {
+                            // `t.k` / `t[k]` that hits, or misses on a table with no
+                            // metatable: the value replaces the receiver in place.
+                            if *depth == 1 {
+                                if let Value::Table(t) = self.stack[table_point] {
+                                    let found = {
+                                        let tb = t.borrow();
+                                        let raw = tb.get_value(&self.stack[table_point + 1]);
+                                        if !matches!(raw, Value::Nil) || !tb.has_metatable() {
+                                            Some(raw)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(v) = found {
+                                        self.stack_count = table_point + 1;
+                                        self.stack[table_point] = v;
+                                        self.stack[table_point + 1] = Value::Nil;
+                                        ip += 1;
+                                        continue;
+                                    }
+                                }
+                            }
                             match self.operate_table(ep, *depth, None) {
                                 Ok(_) => {}
                                 Err(e) => break Err(e),
@@ -4080,7 +4115,27 @@ impl<'gc> VM<'gc> {
     /// through nested metatables, the basis of class inheritance). A function-valued
     /// `__index` would require invoking a closure mid-lookup and is not yet handled
     /// here — such a key resolves to `Nil` for now.
+    #[inline(always)]
     fn meta_index_get(
+        &mut self,
+        mc: &Mutation<'gc>,
+        current: Gc<'gc, RefLock<Table<'gc>>>,
+        key: &Value<'gc>,
+    ) -> Result<Value<'gc>, SiltError> {
+        // The key is present, or there is no metatable to ask: the common case
+        // stays inline in the dispatch loop.
+        {
+            let t = current.borrow();
+            let raw = t.get_value(key);
+            if !matches!(raw, Value::Nil) || !t.has_metatable() {
+                return Ok(raw);
+            }
+        }
+        self.meta_index_chain(mc, current, key)
+    }
+
+    #[inline(never)]
+    fn meta_index_chain(
         &mut self,
         mc: &Mutation<'gc>,
         mut current: Gc<'gc, RefLock<Table<'gc>>>,
@@ -4110,6 +4165,7 @@ impl<'gc> VM<'gc> {
     /// `t[key] = value` honouring `__newindex`: when `key` is absent from `t` and its
     /// metatable has a `__newindex`, a function is called as `f(t, key, value)` and a
     /// table receives the assignment instead (itself subject to its own `__newindex`).
+    #[inline(never)]
     fn meta_newindex_set(
         &mut self,
         mc: &Mutation<'gc>,
@@ -4173,7 +4229,11 @@ impl<'gc> VM<'gc> {
                         Some(value) => {
                             match &current {
                                 Value::Table(t) => {
-                                    self.meta_newindex_set(ep.mc, *t, key, value)?;
+                                    if t.borrow().has_metatable() {
+                                        self.meta_newindex_set(ep.mc, *t, key, value)?;
+                                    } else {
+                                        (*t).borrow_mut(ep.mc).set(key, value);
+                                    }
                                 }
                                 // The wrapper holds no `Gc`, and the payload sits behind
                                 // its own lock, so a shared borrow (no write barrier)
