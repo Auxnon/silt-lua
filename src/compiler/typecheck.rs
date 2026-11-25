@@ -888,6 +888,14 @@ impl Compiler {
         self.tc.stack.last().cloned().unwrap_or(Type::Any)
     }
 
+    /// The types of the top `n` stack values, bottom first.
+    pub(crate) fn tc_top_n(&self, n: usize) -> Vec<Type> {
+        let len = self.tc.stack.len();
+        (0..n)
+            .map(|i| (len + i).checked_sub(n).and_then(|j| self.tc.stack.get(j)).cloned().unwrap_or(Type::Any))
+            .collect()
+    }
+
     /// Forget the push of an instruction the compiler just dropped again.
     pub(crate) fn tc_undo_push(&mut self) {
         self.tc.stack.pop();

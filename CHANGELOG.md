@@ -46,6 +46,10 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
   (`return ...` returned the function itself). Parentheses cut to one value
   (`(f())`, `(...)`), and `return (f())` is no longer a tail call. `f()()` no
   longer passes f's extra results to the function it returns.
+- Multiple assignment to fields and indexes: `t.x, t.y = 1, 2`, `t[i], t[j] = t[j], t[i]`
+  and mixes like `a, t.x = …` used to stop with "Cannot perform table operations on a
+  non-table value". Receivers and keys are evaluated first, then the values, then the
+  assignments, as in Lua.
 - `:=` short declarations work (they failed on every use), including `a, b := …`.
 - With implicit returns on, a function ending in an assignment returned junk (the
   function itself, the table, or the new value); it now returns nothing.
