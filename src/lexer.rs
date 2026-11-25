@@ -313,6 +313,11 @@ impl<'c> Lexer<'c> {
                     is_float = true;
                     self.eat();
                 }
+                // `0xFF_FF`, between digits, as in decimal literals
+                #[cfg(feature = "under-number")]
+                Some('_') if digits > 0 => {
+                    self.eat();
+                }
                 _ => break,
             }
         }
