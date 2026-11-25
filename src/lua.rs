@@ -4298,6 +4298,12 @@ impl<'gc> VM<'gc> {
         self.register_native_function_to(mc, &mut math, "sin", crate::standard::math_sin);
         self.register_native_function_to(mc, &mut math, "cos", crate::standard::math_cos);
         self.register_native_function_to(mc, &mut math, "tan", crate::standard::math_tan);
+        self.register_native_function_to(mc, &mut math, "asin", crate::standard::math_asin);
+        self.register_native_function_to(mc, &mut math, "acos", crate::standard::math_acos);
+        self.register_native_function_to(mc, &mut math, "atan", crate::standard::math_atan);
+        self.register_native_function_to(mc, &mut math, "exp", crate::standard::math_exp);
+        self.register_native_function_to(mc, &mut math, "log", crate::standard::math_log);
+        self.register_native_function_to(mc, &mut math, "fmod", crate::standard::math_fmod);
         self.register_native_function_to(mc, &mut math, "min", crate::standard::math_min);
         self.register_native_function_to(mc, &mut math, "max", crate::standard::math_max);
         self.register_native_function_to(mc, &mut math, "random", crate::standard::math_random);
