@@ -1,7 +1,6 @@
-// Metamethods / OOP. `setmetatable`/`getmetatable`, table-valued `__index` (incl.
-// inheritance chains and method dispatch), and the arithmetic metamethods are wired.
-// Comparison (`__eq`/`__lt`/`__le`), `__concat`, `__unm`, `__newindex`, and
-// function-valued `__index` are tracked below with #[ignore]; remove as each lands.
+// Metamethods / OOP. `setmetatable`/`getmetatable`, `__index` and `__newindex` (table-
+// or function-valued, incl. inheritance chains and method dispatch), the arithmetic
+// metamethods, comparison (`__eq`/`__lt`/`__le`) and `__concat` are wired.
 use silt_lua::{simple, valeq, ExVal};
 
 #[test]
