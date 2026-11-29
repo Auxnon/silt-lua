@@ -1,6 +1,6 @@
 [package]
 name = "silt-cli"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["MakeAvoy <auxnon@gmail.com>"]
 repository = "https://github.com/auxnon/silt-lua"
 license = "MIT"
@@ -21,6 +21,6 @@ vector = ["silt-lua/vector"]
 
 [dependencies]
 # the REPL's highlighting, completion and multi-line checks use the `lsp` analysis API
-silt-lua = { path = "..", version = "0.3.0", features = ["lsp"] }
+silt-lua = { path = "..", version = "0.4.0", features = ["lsp"] }
 reedline = "0.52.1"
 nu-ansi-term = "0.50.3"

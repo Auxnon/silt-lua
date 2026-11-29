@@ -1,3 +1,33 @@
+## v0.4.0
+
+Many changes since 0.3.0; this lists what a host or script will notice. Versions
+before 0.4.0 were never tagged, so earlier entries are incomplete.
+
+### Breaking
+
+- `print` writes plain Lua output: values tab-separated, no `> ` prefix, strings unquoted.
+- Floats print as Lua 5.4 does: `2.0` (not `2`), `%.14g` otherwise.
+- `local x = x` reads the outer `x`; a local is in scope only after its statement.
+- Strings are garbage-collected and `Value` is `Copy`; build strings with `vm.new_string(mc, s)` (lowercase `Value::string` is gone).
+- `Table::new` takes the GC `Metrics`, so table storage counts toward collection.
+
+### Added
+
+- `table.sort` with an optional comparator (stable).
+- `os.clock` and `os.time`.
+- Number literals: exponents, hex integers and hex floats; decimal integers past 64 bits become floats.
+- String escapes: `\ddd`, `\xHH`, `\u{...}`, `\z`.
+- The `silt` CLI runs several files in order in one VM (`silt a.lua b.lua`), exiting 1 on an error.
+- Per-file hot-swap, `call_site`, `string.gmatch`, float keys, long strings.
+- `VM::call_global`, the `snippet` type, Luau-style unions and annotated globals, LSP library files.
+
+### Fixed
+
+- Table constructors of any size (values are flushed in batches of 50).
+- Repeated number literals share a constant, so large data files compile.
+- `pairs` can clear fields while iterating; emptied tables shrink.
+- `table.insert`/`table.remove` on tables grown by index.
+
 ## v0.1.1
 
 - Fixed a huge bug with scope and some missing control flow logic with `if` statements
