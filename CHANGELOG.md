@@ -36,6 +36,8 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
   longer passes f's extra results to the function it returns.
 - Spreading a long native result (`table.unpack` of hundreds of values) no longer
   overflows the stack; more than 255 arguments to one call is a clear error.
+- `...` before the end of a list gives its first value, as in Lua: `g(..., x)`
+  used to be a compile error, and `local a, b = ..., 9` took two varargs.
 
 - `return f()` in a function declaring several results no longer reports a missing
   `nil` value; `(...number)` in a function type no longer reads `number` as a parameter.

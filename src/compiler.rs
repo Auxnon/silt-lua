@@ -3211,6 +3211,11 @@ fn expression<'c>(
     this.parse_precedence(mc, f, it, Precedence::Assignment, skip_step)?;
 
     while let Token::Comma = this.peek(it)? {
+        // only a final `...` spreads: before a comma it gives one value
+        if !this.grouped && matches!(f.chunk.read_last_code(), OpCode::VARARG { .. }) {
+            f.chunk.patch_last(OpCode::VARARG { is_arg: false, count: 1 });
+            this.set_trailing_vararg(false);
+        }
         add!(this);
         devout!("{}", "COMMAS".on_red());
         this.eat(it);
@@ -4840,14 +4845,15 @@ fn arguments<'c>(
                 this.store(it); // consume the VarArg token
                 vararg_variable(this, mc, f, it, false)?;
                 args += 1;
-                // _has_vararg = true;
-                // VarArg must be the last argument
+                // Only a final `...` spreads; anywhere else it gives its first
+                // value (nil when there are none), as in Lua.
                 if let Token::Comma = this.peek(it)? {
-                    // TODO: Add SiltError::VarArgMustBeLast to error types
-                    return Err(this.error_at(SiltError::ExpectedLocalIdentifier));
-                    // Placeholder
+                    truncate_trailing_vararg(this, f);
+                    this.eat(it);
+                    true
+                } else {
+                    false
                 }
-                false // Don't continue the loop
             } else {
                 expression_single(this, mc, f, it, false)?;
                 devout!("{}", "yeah ADD 1".red());

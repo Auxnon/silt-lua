@@ -33,4 +33,3 @@ Found while fixing `return a, f()` / `{f()}` (now spread as in Lua):
   the call path and needs the benchmark A/B.
 - **A generic `for` only takes native iterators** (`pairs`, `ipairs`, ...): a Lua
   closure as the iterator is "not yet supported".
-- **`g(..., x)` is a compile error**; Lua passes the first vararg there.

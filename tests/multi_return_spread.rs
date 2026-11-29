@@ -123,3 +123,24 @@ fn a_call_on_a_call_takes_one_value() {
         "0"
     );
 }
+
+#[test]
+fn a_vararg_before_the_end_gives_one_value() {
+    // `g(..., x)` used to be a compile error
+    const G: &str = "local function g(...) return select('#', ...) .. ':' .. tostring((...)) .. ',' .. tostring(select(2, ...)) end ";
+    assert_eq!(s(&format!("{G} local function h(...) return g(..., 'x') end return h(1, 2, 3)")), "2:1,x");
+    assert_eq!(s(&format!("{G} local function h(...) return g(..., 'x') end return h()")), "2:nil,x");
+    // twice, and with the last one still spreading
+    assert_eq!(
+        s("local function h(...) return select('#', ..., ..., ...) end return tostring(h(4, 5))"),
+        "4"
+    );
+    // native callee, and inside an expression list
+    assert_eq!(s("local function h(...) return string.format('%s-%s', ..., 'z') end return h('a', 'b')"), "a-z");
+    assert_eq!(s("local function h(...) local a, b = ..., 9 return a .. b end return h(3, 4)"), "39");
+    // at the top level of a script
+    assert_eq!(
+        Lua::new_with_standard().run(None, "return select('#', ..., 1)", &mut Compiler::new()).map_err(|e| e.to_string()),
+        Ok(ExVal::Integer(2))
+    );
+}
