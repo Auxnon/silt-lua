@@ -406,6 +406,20 @@ function sum(...) end
         assert!(lib.declarations("file:///proj/typed.lua").iter().all(|(n, _)| n != "busy"));
     }
 
+    #[test]
+    fn variadic_returns_translate_to_declarations() {
+        let mut lib = stub_library();
+        lib.add(
+            "file:///proj/pack.lua",
+            "---@return number\n---@return string ...\nfunction split(s) end\n\n---@return number ...\nfunction nums() end\n",
+        );
+        assert_eq!(decl(&lib, "split").as_deref(), Some("(any) -> (number, ...string)"));
+        assert_eq!(decl(&lib, "nums").as_deref(), Some("() -> (...number)"));
+        let errs = check(&lib, "local a: number, b: string, c: string = split('x')\nlocal d: number, e: number = split('x')");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("Type 'string' could not be converted into 'number'"), "{errs:?}");
+    }
+
     fn check(lib: &Library, src: &str) -> Vec<String> {
         let decls = lib.declarations("file:///proj/main.lua");
         diagnostics_with(src, |c| {

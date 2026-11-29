@@ -544,10 +544,21 @@ fn declaration_of(sym: &Symbol) -> Option<(String, String)> {
                     }
                 })
                 .collect();
-            let returns: Vec<String> = returns.iter().map(|r| checked_type(r)).collect();
+            // `string ...` (lua-language-server) or `...string`: any number of them
+            let returns: Vec<String> = returns
+                .iter()
+                .map(|r| {
+                    let r = r.trim();
+                    match r.strip_prefix("...").or_else(|| r.strip_suffix("...")) {
+                        Some(t) if t.trim().is_empty() => "...any".to_string(),
+                        Some(t) => format!("...{}", checked_type(t.trim())),
+                        None => checked_type(r),
+                    }
+                })
+                .collect();
             let ret = match returns.len() {
                 0 => "any".to_string(),
-                1 => returns[0].clone(),
+                1 if !returns[0].starts_with("...") => returns[0].clone(),
                 _ => format!("({})", returns.join(", ")),
             };
             Some((sym.name.clone(), format!("({}) -> {}", params.join(", "), ret)))
@@ -751,6 +762,12 @@ pub const BUILTINS: &[Builtin] = &[
     Builtin { name: "vec.dot", method: true, params: "other: vec", returns: "number", doc: "Dot product; both operands must be the same dimension." },
     Builtin { name: "vec.distance", method: true, params: "other: vec", returns: "number", doc: "Euclidean distance; both operands must be the same dimension." },
     Builtin { name: "vec.cross", method: true, params: "other: vec3", returns: "vec3", doc: "Cross product; 3D only." },
+    Builtin { name: "vec.reflect", method: true, params: "normal: vec", returns: "vec", doc: "Mirrored about the surface with unit `normal`: `v - 2(v·n)n`. 2D or 3D." },
+    Builtin { name: "vec.lerp", method: true, params: "other: vec, t: number", returns: "vec", doc: "`v + (other - v) * t`; any dimension, `t` unclamped." },
+    Builtin { name: "vec.ray_plane", method: true, params: "dir: vec3, normal: vec3, point: vec3", returns: "number?", doc: "Ray from this origin along `dir` against the plane through `point` with `normal` (either side). Returns `t`, so the hit is `origin + dir * t`; nil if parallel or behind." },
+    Builtin { name: "vec.ray_sphere", method: true, params: "dir: vec3, center: vec3, radius: number", returns: "number?", doc: "Ray from this origin along `dir` against a sphere. Returns `t` of the first crossing at or ahead of the origin (the exit, when starting inside); nil on a miss." },
+    Builtin { name: "vec.ray_box", method: true, params: "dir: vec3, lo: vec3, hi: vec3", returns: "number?", doc: "Ray from this origin along `dir` against the axis-aligned box from `lo` to `hi`. Returns `t` of the first crossing at or ahead of the origin (the exit, when starting inside); nil on a miss." },
+    Builtin { name: "vec.ray_triangle", method: true, params: "dir: vec3, a: vec3, b: vec3, c: vec3", returns: "number?", doc: "Ray from this origin along `dir` against the triangle `a b c`, from either side. Returns `t`, or nil on a miss." },
 ];
 #[cfg(not(feature = "vector"))]
 pub const BUILTINS: &[Builtin] = &[];
@@ -870,7 +887,12 @@ fn annotated(sym: &Symbol) -> Symbol {
                 param_types.push((name.to_string(), ty));
             }
             "return" => {
-                if !lead_ty.is_empty() {
+                // `---@return T ...`: any number of further `T`s
+                if lead_ty == "..." {
+                    returns.push("...".to_string());
+                } else if !lead_ty.is_empty() && lead_desc.trim_start().starts_with("...") {
+                    returns.push(format!("...{}", lead_ty));
+                } else if !lead_ty.is_empty() {
                     returns.push(lead_ty.to_string());
                 }
             }
