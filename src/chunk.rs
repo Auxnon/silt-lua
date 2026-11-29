@@ -19,6 +19,10 @@ pub struct Chunk<'chnk> {
     /// the whole expression or statement the instruction belongs to.
     spans: Vec<(TokenCell, TokenCell)>,
     valid: bool,
+    /// Where each number constant already sits, by its exact bits, so a value
+    /// used many times (a data file's thousands of `1`s) takes one slot.
+    #[collect(require_static)]
+    numbers: crate::hash::FxMap<(bool, u64), usize>,
 }
 
 impl<'chnk> Chunk<'chnk> {
@@ -29,6 +33,7 @@ impl<'chnk> Chunk<'chnk> {
             locations: vec![],
             spans: vec![],
             valid: true,
+            numbers: Default::default(),
         }
     }
     // capacity < 8 ? 8: capacity*2
@@ -81,6 +86,19 @@ impl<'chnk> Chunk<'chnk> {
         // println!("add constant (size is {})", self.constants.len());
         // The caller narrows this to ConstIndex and must check it fits first
         // (Compiler::const_index) — past ConstIndex::MAX it would wrap.
+        // A repeated number reuses its slot: `1` and `1.0` stay distinct, and so
+        // do `0.0` and `-0.0`, since the key is the type plus the exact bits.
+        let key = match value {
+            Value::Integer(i) => Some((true, i as u64)),
+            Value::Number(n) => Some((false, n.to_bits())),
+            _ => None,
+        };
+        if let Some(key) = key {
+            if let Some(&i) = self.numbers.get(&key) {
+                return i;
+            }
+            self.numbers.insert(key, self.constants.len());
+        }
         self.constants.push(value);
         self.constants.len() - 1
     }

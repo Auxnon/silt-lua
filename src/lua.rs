@@ -3232,6 +3232,9 @@ impl<'gc> VM<'gc> {
                     }
                 }
                 OpCode::NEW_TABLE => {
+                    // a constructor keeps up to TABLE_FLUSH values pending per
+                    // level, so nested ones can outrun the headroom a call left
+                    self.ensure_stack();
                     self.push(self.new_table(ep.mc));
                     *self.table_counter.borrow_mut() += 1;
                     pause_point!();

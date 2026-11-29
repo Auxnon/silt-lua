@@ -4102,6 +4102,10 @@ fn truncate_trailing_vararg(this: &mut Compiler, f: FnRef) {
     }
 }
 
+/// Positional constructor values gathered on the stack before a `TABLE_BUILD`
+/// moves them into the table (Lua's `LFIELDS_PER_FLUSH`).
+const TABLE_FLUSH: u8 = 50;
+
 fn tabulate<'c>(
     this: &mut Compiler,
     mc: &Mutation<'c>,
@@ -4166,6 +4170,13 @@ fn tabulate<'c>(
                     if more {
                         // `{..., x}`: a vararg that is not the last element is one value.
                         truncate_trailing_vararg(this, f);
+                        // Move what is pending into the table every TABLE_FLUSH values,
+                        // as Lua does: a constructor of any size then holds at most that
+                        // many values on the stack, and `count` fits its operand.
+                        if count == TABLE_FLUSH {
+                            this.emit_at(f, OpCode::TABLE_BUILD { count, variadic: false });
+                            count = 0;
+                        }
                     }
                     more
                 }
