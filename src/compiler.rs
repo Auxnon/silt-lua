@@ -441,6 +441,10 @@ pub struct Compiler {
     local_count: usize,
     /// This statement is a local declaration
     local_declare_mode: bool,
+    /// Locals a `local` statement has reserved but not yet named (index into
+    /// `locals`, name): a local is in scope only after its statement, so the
+    /// right-hand side of `local x = x` still sees the outer `x`.
+    pending_locals: Vec<(usize, String)>,
     /// This statement is a `global` declaration (its names may take `: T` annotations)
     global_declare_mode: bool,
     labels: HashMap<String, usize>,
@@ -520,6 +524,7 @@ impl Compiler {
             local_offset: vec![],
             local_count: 1,
             local_declare_mode: false,
+            pending_locals: vec![],
             global_declare_mode: false,
             labels: HashMap::new(),
             const_ids: ConstIds::new(),
@@ -1749,17 +1754,23 @@ fn declaration_keyword<'a, 'c: 'a>(
                 // add_local(this, it, ident)?;
                 this.override_pop();
                 // this.eat(it);
-                typing(this, mc, f, it, None)?;
+                let mark = this.pending_locals.len();
+                let r = typing(this, mc, f, it, None);
+                name_pending_locals(this, mark);
+                r?;
             } else {
                 this.global_declare_mode = !local;
                 let ident = this.identifer_constant(mc, f, ident.to_string());
-                typing(
+                let mark = this.pending_locals.len();
+                let r = typing(
                     this,
                     mc,
                     f,
                     it,
                     Some((ident, (location.line, location.col))),
-                )?;
+                );
+                name_pending_locals(this, mark);
+                r?;
                 this.global_declare_mode = false;
                 // typing(this, f, it, Some((ident, (location.line,location.col))))?;
             }
@@ -1821,6 +1832,24 @@ fn declaration_scope<'a, 'c: 'a>(
 //     }
 //     Ok(())
 // }
+
+/// Reserve the slot for a name a `local` statement declares, without bringing
+/// the name into scope yet (see `pending_locals`). The setter/getter pair is
+/// unused for a declaration (its value lands in the slot), so it is a dummy.
+fn declare_pending_local(this: &mut Compiler, ident: String) -> Result<(OpCode, OpCode), ErrorTuple> {
+    add_local_placeholder(this)?;
+    this.pending_locals.push((this.locals.len() - 1, ident));
+    Ok((OpCode::NIL, OpCode::NIL))
+}
+
+/// Bring the names reserved since `mark` into scope: their statement is done.
+fn name_pending_locals(this: &mut Compiler, mark: usize) {
+    for (i, name) in this.pending_locals.drain(mark..) {
+        if let Some(local) = this.locals.get_mut(i) {
+            local.ident = Some(name);
+        }
+    }
+}
 
 /** Store location as a local to resolve getters with, the index pointing to the stack */
 fn add_local(
@@ -3597,10 +3626,10 @@ fn named_variable<'c>(
     let ops = if let Token::Identifier(ident) = t {
         // devout!("assigning to identifier: {}", ident);
         if this.local_declare_mode {
-            add_local(this, ident.clone())?;
-            // this.eat(it);
+            declare_pending_local(this, ident)?
+        } else {
+            resolve_etters(this, mc, f, it, ident)
         }
-        resolve_etters(this, mc, f, it, ident)
     } else {
         unreachable!()
     };
@@ -3637,10 +3666,10 @@ fn named_variable<'c>(
                 let name = if let Token::Identifier(ident) = &t { ident.clone() } else { String::new() };
                 let ops = if let Token::Identifier(ident) = t {
                     if this.local_declare_mode {
-                        add_local(this, ident.clone())?;
-                        // this.eat(it);
+                        declare_pending_local(this, ident)?
+                    } else {
+                        resolve_etters(this, mc, f, it, ident)
                     }
-                    resolve_etters(this, mc, f, it, ident)
                 } else {
                     unreachable!()
                 };
