@@ -3012,7 +3012,12 @@ fn return_statement<'c>(
     // marked MULTIRET is never the last op), so no information is lost.
     if this.get_expression_count() == 1 && !f.is_script {
         match *f.chunk.read_last_code() {
-            OpCode::CALL(a, 0, v) => f.chunk.patch_last(OpCode::TAILCALL(a, v)),
+            OpCode::CALL(a, 0, v) => {
+                f.chunk.patch_last(OpCode::TAILCALL(a, v));
+                // the frame returns every result of the call
+                #[cfg(feature = "typing")]
+                this.tc_open_last_call();
+            }
             OpCode::GET_LOCAL { index } => f.chunk.patch_last(OpCode::RETURN_LOCAL { index }),
             _ => {}
         }
@@ -3786,6 +3791,8 @@ fn named_variable<'c>(
                                 // flag already resolved by call()/arguments().
                                 // devout!("{} {}", "modify call to ".red(), remainder + 1);
                                 f.chunk.patch_last(OpCode::CALL(*u, (remainder + 1) as u8, *v));
+                                #[cfg(feature = "typing")]
+                                this.tc_spread_last_call((remainder + 1) as usize);
                             }
                             // we have exception for vararg because they set their own stack lengths and dont need nil padding
                             OpCode::VARARG {
@@ -4652,6 +4659,8 @@ fn call<'c>(
         };
         if let Some(op) = patched {
             f.chunk.patch_last(op);
+            #[cfg(feature = "typing")]
+            this.tc_open_last_call();
         }
     }
     let variadic = trailing_vararg || trailing_multiret;

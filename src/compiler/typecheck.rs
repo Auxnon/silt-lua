@@ -36,7 +36,7 @@ use crate::{
     function::FunctionObject,
     lexer::Lexer,
     token::{Operator, Token},
-    types::{assignable, FnSig, Snippetness, TableShape, Type},
+    types::{assignable, fixed_returns, rest_return, return_at, FnSig, Snippetness, TableShape, Type},
     value::Value,
 };
 
@@ -88,6 +88,13 @@ pub(crate) struct TypeCheck {
     pub last_const_str: Option<String>,
     /// The RETURN being emitted is the compiler's own fall-off-the-end return.
     pub implicit_return: bool,
+    /// Declared results of the call `check_call` saw last (`None`: unknown), so
+    /// the compiler can widen it when it later asks that call for more values.
+    pub last_results: Option<Vec<Type>>,
+    /// The call just compiled was opened to all its results (a trailing argument
+    /// or `return f()`): its declared results, `None` when unknown. Taken by the
+    /// CALL or RETURN that consumes the open list.
+    pub open_tail: Option<Option<Vec<Type>>>,
 }
 
 /// A refinement applied to one local inside an `if` branch.
@@ -198,6 +205,8 @@ impl Compiler {
         self.tc.stack.clear();
         self.tc.starts.clear();
         self.tc.last_const_str = None;
+        self.tc.last_results = None;
+        self.tc.open_tail = None;
     }
 
     /// A type error spanning the offending expression: from the start of the value(s)
@@ -260,6 +269,7 @@ impl Compiler {
             Type::Snippet(Some(sig)) => {
                 Type::Snippet(Some(Box::new(self.resolve_sig(sig, depth + 1))))
             }
+            Type::Variadic(t) => Type::Variadic(Box::new(self.resolve_depth(t, depth + 1))),
             other => other.clone(),
         }
     }
@@ -487,9 +497,23 @@ impl Compiler {
             | META(_)
             | TABLE_GET_FROM { .. } => {}
             RETURN(n) => {
-                let vals = self.tpopn(*n as usize);
+                let mut vals = self.tpopn(*n as usize);
+                // `return f()`: the last value stands for all of f's results
+                let open = self.tc.open_tail.take();
+                let known = match open {
+                    Some(Some(results)) => {
+                        vals.pop();
+                        vals.extend_from_slice(&results);
+                        true
+                    }
+                    Some(None) => {
+                        vals.pop();
+                        false
+                    }
+                    None => true,
+                };
                 if !self.tc.implicit_return {
-                    self.check_return(&vals, loc);
+                    self.check_return(&vals, known, loc);
                 }
             }
             ADD | SUB | MULTIPLY | DIVIDE | MODULUS | POWER | FLOOR_DIVIDE | BIT_AND | BIT_OR
@@ -733,7 +757,11 @@ impl Compiler {
         }
     }
 
-    fn check_return(&mut self, vals: &[Type], loc: TokenCell) {
+    /// `vals` are the returned types; with `complete` false the statement ends in
+    /// a call of unknown results, so only the positions it fixes are checked. A
+    /// `...T` among `vals` (returning another function's results) stands for any
+    /// number of further `T`s.
+    fn check_return(&mut self, vals: &[Type], complete: bool, loc: TokenCell) {
         if self.functional_depth == 0 {
             return;
         }
@@ -741,27 +769,43 @@ impl Compiler {
             Some(r) => r.clone(),
             None => return,
         };
-        if vals.len() > declared.len() {
+        let fixed = fixed_returns(&declared);
+        let rest = rest_return(&declared).cloned();
+        let produced = fixed_returns(vals).len();
+        if rest.is_none() && produced > fixed.len() {
             self.type_error(
                 format!(
                     "Function returns {} value{} but {} {} declared",
-                    vals.len(),
-                    if vals.len() == 1 { "" } else { "s" },
-                    declared.len(),
-                    if declared.len() == 1 { "is" } else { "are" }
+                    produced,
+                    if produced == 1 { "" } else { "s" },
+                    fixed.len(),
+                    if fixed.len() == 1 { "is" } else { "are" }
                 ),
                 loc,
             );
         }
-        for (i, want) in declared.iter().enumerate() {
-            let got = vals.get(i).cloned().unwrap_or(Type::Nil);
-            if !self.fits(want, &got) {
-                let msg = format!(
-                    "{} (return value {})",
-                    self.conversion_error(want, &got),
-                    i + 1
-                );
-                self.type_error(msg, loc);
+        let vt = rest_return(vals).cloned();
+        let check = |this: &mut Self, i: usize, want: &Type, got: &Type| {
+            if !this.fits(want, got) {
+                let msg = format!("{} (return value {})", this.conversion_error(want, got), i + 1);
+                this.type_error(msg, loc);
+            }
+        };
+        for (i, want) in fixed.iter().enumerate() {
+            if i < produced || vt.is_some() {
+                // produced here, or by the `...T` the statement ends with
+                check(self, i, want, &return_at(vals, i));
+            } else if complete {
+                // nothing supplies it: the caller gets nil
+                check(self, i, want, &Type::Nil);
+            }
+        }
+        if let Some(rest) = &rest {
+            for i in fixed.len()..produced {
+                check(self, i, rest, &return_at(vals, i));
+            }
+            if let Some(vt) = &vt {
+                check(self, produced.max(fixed.len()), rest, vt);
             }
         }
     }
@@ -769,8 +813,18 @@ impl Compiler {
     /// Pop callee + args, check them against the callee's signature when known,
     /// push `want` result types.
     fn check_call(&mut self, arity: usize, variadic: bool, want: usize, loc: TokenCell) {
-        let args = self.tpopn(arity);
+        let mut args = self.tpopn(arity);
         let callee = self.tpop_resolved();
+        // a trailing call spreads all its results into the argument list; with its
+        // results declared the count is known after all
+        let mut variadic = variadic;
+        if variadic {
+            if let Some(Some(results)) = self.tc.open_tail.take() {
+                args.pop();
+                args.extend_from_slice(&results);
+                variadic = rest_return(&args).is_some();
+            }
+        }
         let mut results: Option<Vec<Type>> = None;
         match &callee {
             Type::Function(Some(sig)) | Type::Snippet(Some(sig)) => {
@@ -797,6 +851,16 @@ impl Compiler {
                             self.type_error(msg, loc);
                         }
                     }
+                } else if rest_return(&args).is_some() {
+                    // spread from a `...T` result: the fixed part is still known
+                    for (i, p) in sig.params.iter().enumerate() {
+                        let a = return_at(&args, i);
+                        if !self.fits(p, &a) {
+                            let msg =
+                                format!("{} (argument {})", self.conversion_error(p, &a), i + 1);
+                            self.type_error(msg, loc);
+                        }
+                    }
                 }
                 results = sig.returns.clone();
             }
@@ -809,11 +873,35 @@ impl Compiler {
         }
         for i in 0..want {
             let t = match &results {
-                Some(r) => r.get(i).cloned().unwrap_or(Type::Nil),
+                Some(r) => return_at(r, i),
                 None => Type::Any,
             };
             self.tpush(t);
         }
+        self.tc.last_results = results;
+    }
+
+    /// The compiler asked the call it just emitted for `count` results (`local
+    /// a, b = f()`, `a, b = f()`, `for k, v in f()`): widen its one pushed type
+    /// to that many, each from the call's declared results.
+    pub(crate) fn tc_spread_last_call(&mut self, count: usize) {
+        let start = self.tc.starts.last().copied();
+        self.tc.stack.pop();
+        self.tc.starts.pop();
+        let results = self.tc.last_results.clone();
+        for i in 0..count {
+            self.tc.stack.push(match &results {
+                Some(r) => return_at(r, i),
+                None => Type::Any,
+            });
+            self.tc.starts.push(start.unwrap_or(self.tc.op_loc));
+        }
+    }
+
+    /// The call just emitted now yields all its results to the next CALL (as its
+    /// last argument) or RETURN (`return f()`).
+    pub(crate) fn tc_open_last_call(&mut self) {
+        self.tc.open_tail = Some(self.tc.last_results.clone());
     }
 
     fn index_result(
@@ -1356,8 +1444,11 @@ impl Compiler {
             if matches!(self.peek(it)?, Token::VarArg) {
                 self.eat(it);
                 variadic = true;
+                // `...: T` or `...T`; the element type is not checked yet
                 if matches!(self.peek(it)?, Token::Colon) {
                     self.eat(it);
+                }
+                if !matches!(self.peek(it)?, Token::CloseParen | Token::Comma) {
                     self.parse_type(it)?;
                 }
             } else {
@@ -1389,10 +1480,22 @@ impl Compiler {
         &mut self,
         it: &mut Peekable<Lexer>,
     ) -> Result<Vec<Type>, crate::error::ErrorTuple> {
+        if matches!(self.peek(it)?, Token::VarArg) {
+            // `: ...T`
+            return Ok(vec![self.parse_rest_type(it)?]);
+        }
         if matches!(self.peek(it)?, Token::OpenParen) {
             self.eat(it);
             let mut out = vec![];
             while !matches!(self.peek(it)?, Token::CloseParen) {
+                if matches!(self.peek(it)?, Token::VarArg) {
+                    // `(T, ...U)`: the tail must come last
+                    out.push(self.parse_rest_type(it)?);
+                    if !matches!(self.peek(it)?, Token::CloseParen) {
+                        return Err(self.error_at(SiltError::ExpectedToken(Token::CloseParen)));
+                    }
+                    break;
+                }
                 out.push(self.parse_type(it)?);
                 if matches!(self.peek(it)?, Token::Comma) {
                     self.eat(it);
@@ -1413,6 +1516,19 @@ impl Compiler {
             return Ok(out);
         }
         Ok(vec![self.parse_type(it)?])
+    }
+
+    /// `...T` (or a bare `...`, any values): a return list's open tail.
+    fn parse_rest_type(
+        &mut self,
+        it: &mut Peekable<Lexer>,
+    ) -> Result<Type, crate::error::ErrorTuple> {
+        self.eat(it); // `...`
+        let t = match self.peek(it)? {
+            Token::CloseParen | Token::Comma | Token::EOF => Type::Any,
+            _ => self.parse_type(it)?,
+        };
+        Ok(Type::Variadic(Box::new(t)))
     }
 
     fn expect(

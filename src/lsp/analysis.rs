@@ -137,6 +137,8 @@ fn skip_type(toks: &[Tok], mut i: usize) -> usize {
         let Some(t) = toks.get(i) else { return i };
         match &t.token {
             Token::Identifier(_) | Token::Nil | Token::Function => i + 1,
+            // `...T`, a return list's open tail
+            Token::VarArg => skip_atom(toks, i + 1),
             Token::OpenBrace | Token::OpenParen | Token::OpenBracket => {
                 let (open, close) = match &t.token {
                     Token::OpenBrace => (Token::OpenBrace, Token::CloseBrace),

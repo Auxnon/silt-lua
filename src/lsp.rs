@@ -544,10 +544,21 @@ fn declaration_of(sym: &Symbol) -> Option<(String, String)> {
                     }
                 })
                 .collect();
-            let returns: Vec<String> = returns.iter().map(|r| checked_type(r)).collect();
+            // `string ...` (lua-language-server) or `...string`: any number of them
+            let returns: Vec<String> = returns
+                .iter()
+                .map(|r| {
+                    let r = r.trim();
+                    match r.strip_prefix("...").or_else(|| r.strip_suffix("...")) {
+                        Some(t) if t.trim().is_empty() => "...any".to_string(),
+                        Some(t) => format!("...{}", checked_type(t.trim())),
+                        None => checked_type(r),
+                    }
+                })
+                .collect();
             let ret = match returns.len() {
                 0 => "any".to_string(),
-                1 => returns[0].clone(),
+                1 if !returns[0].starts_with("...") => returns[0].clone(),
                 _ => format!("({})", returns.join(", ")),
             };
             Some((sym.name.clone(), format!("({}) -> {}", params.join(", "), ret)))
@@ -870,7 +881,12 @@ fn annotated(sym: &Symbol) -> Symbol {
                 param_types.push((name.to_string(), ty));
             }
             "return" => {
-                if !lead_ty.is_empty() {
+                // `---@return T ...`: any number of further `T`s
+                if lead_ty == "..." {
+                    returns.push("...".to_string());
+                } else if !lead_ty.is_empty() && lead_desc.trim_start().starts_with("...") {
+                    returns.push(format!("...{}", lead_ty));
+                } else if !lead_ty.is_empty() {
                     returns.push(lead_ty.to_string());
                 }
             }
