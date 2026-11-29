@@ -106,6 +106,41 @@ pub enum ExVal {
     Vec4(Vec4),
 }
 
+/// A float as Lua 5.4 writes it (`%.14g`, then `.0` if that reads as an
+/// integer): `2.0`, `0.1`, `1e+21`, `-0.0`, `inf`, `nan`.
+pub fn fmt_float(n: f64) -> String {
+    if n.is_nan() {
+        return if n.is_sign_negative() { "-nan" } else { "nan" }.into();
+    }
+    if n.is_infinite() {
+        return if n < 0.0 { "-inf" } else { "inf" }.into();
+    }
+    let mut out = if n == 0.0 {
+        if n.is_sign_negative() { "-0".to_string() } else { "0".to_string() }
+    } else {
+        // %.14g: 14 significant digits, scientific when the exponent is < -4 or >= 14
+        let sci = format!("{:.13e}", n);
+        let (mantissa, exp) = sci.split_once('e').unwrap();
+        let exp: i32 = exp.parse().unwrap();
+        let trim = |s: &str| -> String {
+            if s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            } else {
+                s.to_string()
+            }
+        };
+        if exp < -4 || exp >= 14 {
+            format!("{}e{}{:02}", trim(mantissa), if exp < 0 { '-' } else { '+' }, exp.abs())
+        } else {
+            trim(&format!("{:.*}", (13 - exp) as usize, n))
+        }
+    };
+    if out.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        out.push_str(".0");
+    }
+    out
+}
+
 impl ExVal {
     pub fn into_value<'g>(
         &self,
@@ -134,7 +169,7 @@ impl ExVal {
         match self {
             ExVal::String(s) => s.to_string(),
             ExVal::Integer(i) => i.to_string(),
-            ExVal::Number(n) => n.to_string(),
+            ExVal::Number(n) => fmt_float(*n),
             ExVal::Meta(m) => m.to_string(),
             ExVal::UserData(u) => u.to_string(),
             ExVal::Infinity(b) => format!("{}inf", if *b { "" } else { "-" }),
@@ -232,7 +267,7 @@ impl std::fmt::Display for ExVal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExVal::Integer(i) => write!(f, "{}", i),
-            ExVal::Number(n) => write!(f, "{}", n),
+            ExVal::Number(n) => write!(f, "{}", fmt_float(*n)),
             ExVal::Bool(b) => write!(f, "{}", b),
             ExVal::Nil => write!(f, "nil"),
             ExVal::String(s) | ExVal::Meta(s) => write!(f, "\"{}\"", s),
@@ -261,7 +296,7 @@ impl std::fmt::Display for Value<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Value::Integer(i) => write!(f, "{}", i),
-            Value::Number(n) => write!(f, "{}", n),
+            Value::Number(n) => write!(f, "{}", fmt_float(*n)),
             Value::Bool(b) => write!(f, "{}", b),
             Value::Nil => write!(f, "nil"),
             Value::String(s) => write!(f, "\"{}\"", s),
@@ -353,7 +388,7 @@ impl<'v> Value<'v> {
         match self {
             Value::String(s) => s.to_string(),
             Value::Integer(i) => i.to_string(),
-            Value::Number(n) => n.to_string(),
+            Value::Number(n) => fmt_float(*n),
             Value::NativeFunction(_) => "native_function".to_string(),
             Value::Function(f) => match &f.name {
                 Some(s) => s.to_owned(),

@@ -56,7 +56,7 @@ fn array_field_set_preserves_order() {
                s=s..r.vx..','..r.vy..','..r.vz..'|' end return s";
     assert_eq!(
         run(src),
-        ExVal::String("1,2,3|1,2,3|1,2,3|1,2,3|1,2,3|1,2,3|1,2,3|1,2,3|".to_string())
+        ExVal::String("1.0,2.0,3.0|".repeat(8))
     );
 }
 
