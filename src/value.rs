@@ -1232,7 +1232,7 @@ where
 // pub struct MultiValue<'lua>(Vec<Value<'lua>>);
 type ValueResult<'a> = Result<Value<'a>, SiltError>;
 type Values<'a> = Vec<Value<'a>>;
-type ValuesResult<'a> = Result<Values<'a>, SiltError>;
+pub(crate) type ValuesResult<'a> = Result<Values<'a>, SiltError>;
 
 pub trait ToLuaMulti<'a> {
     /// Collect into a `Vec<Value>` — used at the Rust boundary (`call_with_params`

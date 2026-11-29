@@ -3064,7 +3064,10 @@ fn return_statement<'c>(
         match *f.chunk.read_last_code() {
             OpCode::CALL(a, 0, v) => {
                 f.chunk.patch_last(OpCode::TAILCALL(a, v));
-                // the frame returns every result of the call
+                // the frame returns every result of the call. A Lua callee takes
+                // over the frame and never reaches the RETURN; a native leaves its
+                // results open for it.
+                open = true;
                 #[cfg(feature = "typing")]
                 this.tc_open_last_call();
             }

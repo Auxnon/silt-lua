@@ -3062,7 +3062,7 @@ impl<'gc> VM<'gc> {
                     // inherits the current frame's multi_return below.
                     let (arity, multi, variadic, tail) = match instruction {
                         OpCode::CALL(a, m, v) => (*a, *m, *v, false),
-                        OpCode::TAILCALL(a, v) => (*a, 0u8, *v, true),
+                        OpCode::TAILCALL(a, v) => (*a, crate::code::MULTIRET, *v, true),
                         _ => unreachable!(),
                     };
                     // Resolve the true argument count. When the call spreads `...`
@@ -4297,6 +4297,7 @@ impl<'gc> VM<'gc> {
             self.register_native_function_to(mc, &mut vec, "cross", crate::vector_lib::cross);
             self.register_native_function_to(mc, &mut vec, "reflect", crate::vector_lib::reflect);
             self.register_native_function_to(mc, &mut vec, "lerp", crate::vector_lib::lerp);
+            self.register_native_function_to(mc, &mut vec, "unpack", crate::vector_lib::unpack);
             self.register_native_function_to(mc, &mut vec, "ray_plane", crate::vector_lib::ray_plane);
             self.register_native_function_to(mc, &mut vec, "ray_sphere", crate::vector_lib::ray_sphere);
             self.register_native_function_to(mc, &mut vec, "ray_box", crate::vector_lib::ray_box);

@@ -144,3 +144,16 @@ fn a_vararg_before_the_end_gives_one_value() {
         Ok(ExVal::Integer(2))
     );
 }
+
+#[test]
+fn returning_a_natives_results() {
+    // `return native()` used to keep one value
+    assert_eq!(s("local function c() return table.unpack({1, 2, 3}) end return tostring(select('#', c()))"), "3");
+    assert_eq!(
+        s("local function c(t) return table.unpack(t) end return table.concat({c({4, 5})}, ',')"),
+        "4,5"
+    );
+    // still one when cut, and a Lua callee is unchanged
+    assert_eq!(s("local function c() return (table.unpack({1, 2})) end return tostring(select('#', c()))"), "1");
+    assert_eq!(s(&format!("{F} local function c() return f() end return tostring(select('#', c()))")), "2");
+}

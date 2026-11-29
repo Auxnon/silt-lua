@@ -53,6 +53,26 @@ pub fn length<'l>(_: &mut VM<'l>, _: &Mutation<'l>, v: Value<'l>) -> InnerResult
     Ok(Value::Number(n as f64))
 }
 
+/// A vector's components as separate return values (see [`unpack`]).
+pub struct Components(u8, [f32; 4]);
+
+impl<'a> crate::value::ToLuaMulti<'a> for Components {
+    fn to_lua_multi(self, _: &VM<'a>, _: &Mutation<'a>) -> crate::value::ValuesResult<'a> {
+        Ok(self.1[..self.0 as usize].iter().map(|c| Value::Number(*c as f64)).collect())
+    }
+}
+
+/// `v:unpack()` — the components as separate values: `x, y` for a vec2, up to
+/// `x, y, z, w` for a vec4.
+pub fn unpack<'l>(_: &mut VM<'l>, _: &Mutation<'l>, v: Value<'l>) -> Result<Components, SiltError> {
+    match v {
+        Value::Vec2(v) => Ok(Components(2, [v.0.x, v.0.y, 0.0, 0.0])),
+        Value::Vec3(v) => Ok(Components(3, [v.0.x, v.0.y, v.0.z, 0.0])),
+        Value::Vec4(v) => Ok(Components(4, [v.0.x, v.0.y, v.0.z, v.0.w])),
+        _ => Err(bad_self("unpack")),
+    }
+}
+
 /// `v:length_squared()` — length², cheaper (no sqrt).
 pub fn length_squared<'l>(_: &mut VM<'l>, _: &Mutation<'l>, v: Value<'l>) -> InnerResult<'l> {
     let n = match v {
