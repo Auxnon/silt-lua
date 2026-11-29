@@ -43,6 +43,39 @@ pub enum Type {
     /// A type alias by name, resolved against the compile's alias table at check
     /// time. Unknown names stay `Named` and behave as `Any`.
     Named(String),
+    /// `...T`: any number of further values of `T`. Only meaningful as the last
+    /// entry of a return list (`(): (number, ...string)`); read a list through
+    /// [`return_at`] rather than indexing it.
+    Variadic(Box<Type>),
+}
+
+/// The type of the `i`th value a return list produces: past a fixed list that is
+/// `nil`, past a `...T` tail it is `T`.
+pub fn return_at(returns: &[Type], i: usize) -> Type {
+    let fixed = fixed_returns(returns);
+    if i < fixed.len() {
+        return fixed[i].clone();
+    }
+    match returns.last() {
+        Some(Type::Variadic(t)) => (**t).clone(),
+        _ => Type::Nil,
+    }
+}
+
+/// The fixed part of a return list (everything before a `...T` tail).
+pub fn fixed_returns(returns: &[Type]) -> &[Type] {
+    match returns.last() {
+        Some(Type::Variadic(_)) => &returns[..returns.len() - 1],
+        _ => returns,
+    }
+}
+
+/// The `T` of a return list's `...T` tail, if it has one.
+pub fn rest_return(returns: &[Type]) -> Option<&Type> {
+    match returns.last() {
+        Some(Type::Variadic(t)) => Some(t),
+        _ => None,
+    }
 }
 
 /// A function signature: `(params) -> returns`.
@@ -325,11 +358,40 @@ fn sig_assignable(target: &FnSig, value: &FnSig) -> bool {
     }
     // the value must supply every declared return, each of a compatible type
     match (&target.returns, &value.returns) {
-        (Some(t), Some(v)) => {
-            t.len() <= v.len() && t.iter().zip(v.iter()).all(|(a, b)| assignable(a, b))
-        }
+        (Some(t), Some(v)) => returns_assignable(t, v),
         _ => true,
     }
+}
+
+/// Can a function returning `value` stand in where `target` is expected? Each
+/// position the target names must be filled compatibly; a `...T` tail on the
+/// target also takes every further value the other side may produce.
+fn returns_assignable(target: &[Type], value: &[Type]) -> bool {
+    let (tf, vf) = (fixed_returns(target), fixed_returns(value));
+    let (tr, vr) = (rest_return(target), rest_return(value));
+    // fixed target positions: the value must produce them (from its list or its tail)
+    for (i, t) in tf.iter().enumerate() {
+        if i >= vf.len() && vr.is_none() {
+            return false;
+        }
+        if !assignable(t, &return_at(value, i)) {
+            return false;
+        }
+    }
+    if let Some(tr) = tr {
+        // values beyond the target's fixed part land in its tail
+        for v in vf.iter().skip(tf.len()) {
+            if !assignable(tr, v) {
+                return false;
+            }
+        }
+        if let Some(vr) = vr {
+            if !assignable(tr, vr) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 impl fmt::Display for Type {
@@ -364,6 +426,7 @@ impl fmt::Display for Type {
                 Ok(())
             }
             Type::Named(n) => write!(f, "{}", n),
+            Type::Variadic(t) => write!(f, "...{}", t),
         }
     }
 }
@@ -386,7 +449,7 @@ impl fmt::Display for FnSig {
         write!(f, ") -> ")?;
         match &self.returns {
             None => write!(f, "any"),
-            Some(r) if r.len() == 1 => write!(f, "{}", r[0]),
+            Some(r) if r.len() == 1 && !matches!(r[0], Type::Variadic(_)) => write!(f, "{}", r[0]),
             Some(r) => {
                 write!(f, "(")?;
                 for (i, t) in r.iter().enumerate() {

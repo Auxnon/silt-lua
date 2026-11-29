@@ -726,6 +726,7 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "pairs",
     "ipairs",
     "table",
+    "os",
     "math",
     "string",
     #[cfg(feature = "vector")]
@@ -3232,6 +3233,9 @@ impl<'gc> VM<'gc> {
                     }
                 }
                 OpCode::NEW_TABLE => {
+                    // a constructor keeps up to TABLE_FLUSH values pending per
+                    // level, so nested ones can outrun the headroom a call left
+                    self.ensure_stack();
                     self.push(self.new_table(ep.mc));
                     *self.table_counter.borrow_mut() += 1;
                     pause_point!();
@@ -3447,7 +3451,7 @@ impl<'gc> VM<'gc> {
     // }
 
     #[inline]
-    fn is_truthy(v: &Value) -> bool {
+    pub(crate) fn is_truthy(v: &Value) -> bool {
         match v {
             Value::Bool(b) => *b,
             Value::Nil => false,
@@ -3482,7 +3486,7 @@ impl<'gc> VM<'gc> {
     }
 
     #[inline]
-    fn is_less(l: &Value, r: &Value) -> Result<bool, SiltError> {
+    pub(crate) fn is_less(l: &Value, r: &Value) -> Result<bool, SiltError> {
         Ok(match (l, r) {
             (Value::Number(left), Value::Number(right)) => left < right,
             (Value::Integer(left), Value::Integer(right)) => left < right,
@@ -4145,10 +4149,18 @@ impl<'gc> VM<'gc> {
         let mut table = self.raw_table();
         self.register_native_function_to(mc, &mut table, "insert", crate::standard::table_insert);
         self.register_native_function_to(mc, &mut table, "remove", crate::standard::table_remove);
+        self.register_native_multi_function_to(mc, &mut table, "sort", crate::standard::table_sort);
         self.register_native_multi_function_to(mc, &mut table, "concat", crate::standard::table_concat);
         self.register_native_multi_function_to(mc, &mut table, "unpack", crate::standard::table_unpack);
         let t = self.wrap_table(mc, table);
         self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "table")), t);
+
+        // os: just the clocks (no files, processes or environment)
+        let mut os = self.raw_table();
+        self.register_native_function_to(mc, &mut os, "clock", crate::standard::os_clock);
+        self.register_native_function_to(mc, &mut os, "time", crate::standard::os_time);
+        let os = self.wrap_table(mc, os);
+        self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "os")), os);
 
         // math library
         let mut math = self.raw_table();
@@ -4231,6 +4243,17 @@ impl<'gc> VM<'gc> {
             self.register_native_function_to(mc, &mut vec, "dot", crate::vector_lib::dot);
             self.register_native_function_to(mc, &mut vec, "distance", crate::vector_lib::distance);
             self.register_native_function_to(mc, &mut vec, "cross", crate::vector_lib::cross);
+            self.register_native_function_to(mc, &mut vec, "reflect", crate::vector_lib::reflect);
+            self.register_native_function_to(mc, &mut vec, "lerp", crate::vector_lib::lerp);
+            self.register_native_function_to(mc, &mut vec, "ray_plane", crate::vector_lib::ray_plane);
+            self.register_native_function_to(mc, &mut vec, "ray_sphere", crate::vector_lib::ray_sphere);
+            self.register_native_function_to(mc, &mut vec, "ray_box", crate::vector_lib::ray_box);
+            self.register_native_function_to(
+                mc,
+                &mut vec,
+                "ray_triangle",
+                crate::vector_lib::ray_triangle,
+            );
             let vec_t = self.wrap_table(mc, vec);
             self.vec_lib = vec_t;
             self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "vec")), vec_t);
