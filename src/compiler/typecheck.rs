@@ -496,7 +496,7 @@ impl Compiler {
             | LITERAL { .. }
             | META(_)
             | TABLE_GET_FROM { .. } => {}
-            RETURN(n) => {
+            RETURN(n) | RETURN_OPEN(n) => {
                 let mut vals = self.tpopn(*n as usize);
                 // `return f()`: the last value stands for all of f's results
                 let open = self.tc.open_tail.take();
@@ -720,7 +720,9 @@ impl Compiler {
             }
             VARARG { is_arg, count } => {
                 if !*is_arg {
-                    for _ in 0..*count {
+                    // `return ...` (MULTIRET) stands as one value until RETURN opens it
+                    let n = if *count == MULTIRET { 1 } else { *count };
+                    for _ in 0..n {
                         self.tpush(Type::Any);
                     }
                 }
@@ -896,6 +898,11 @@ impl Compiler {
             });
             self.tc.starts.push(start.unwrap_or(self.tc.op_loc));
         }
+    }
+
+    /// `return ...`: the last value stands for any number of unknown ones.
+    pub(crate) fn tc_open_unknown(&mut self) {
+        self.tc.open_tail = Some(None);
     }
 
     /// The call just emitted now yields all its results to the next CALL (as its

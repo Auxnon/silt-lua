@@ -29,6 +29,14 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Fixed
 
+- A call or `...` ending a longer list spreads all its values, as in Lua:
+  `return a, f()`, `return ...`, `return a, ...` and `{a, f()}` used to keep one
+  (`return ...` returned the function itself). Parentheses cut to one value
+  (`(f())`, `(...)`), and `return (f())` is no longer a tail call. `f()()` no
+  longer passes f's extra results to the function it returns.
+- Spreading a long native result (`table.unpack` of hundreds of values) no longer
+  overflows the stack; more than 255 arguments to one call is a clear error.
+
 - `return f()` in a function declaring several results no longer reports a missing
   `nil` value; `(...number)` in a function type no longer reads `number` as a parameter.
 

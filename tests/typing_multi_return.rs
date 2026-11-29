@@ -1,8 +1,8 @@
 //! Type checks across multiple return values (feature `typing`): a call's
 //! declared results are checked wherever they land, by position. Lua's rules
 //! decide where that is: a call spreads all its results only as the last of a
-//! list (`local a, b = f()`, `g(1, f())`, `return f()`); anywhere else it gives
-//! one. `...T` declares any number of further `T`s.
+//! list (`local a, b = f()`, `g(1, f())`, `return x, f()`); anywhere else it
+//! gives one. `...T` declares any number of further `T`s.
 #![cfg(feature = "typing")]
 
 use silt_lua::{Compiler, ExVal, Lua};
@@ -83,6 +83,12 @@ fn returning_another_functions_results() {
     type_error(
         &format!("{F} local function g(): (number, string, string) return f() end"),
         "Type 'nil' could not be converted into 'string' (return value 3)",
+    );
+    // after other values too
+    ok(&format!("{F} local function g(): (boolean, number, string) return true, f() end"));
+    type_error(
+        &format!("{F} local function g(): (boolean, number, number) return true, f() end"),
+        "Type 'string' could not be converted into 'number' (return value 3)",
     );
     // unknown results: nothing to check, and no false error
     ok("local function u() return 1 end local function g(): (number, string) return u() end");

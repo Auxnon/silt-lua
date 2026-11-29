@@ -187,6 +187,10 @@ pub enum OpCode {
     /// Duplicate the top `n` stack values in order (used by compound assignment
     /// to a table field so the receiver+keys can feed both a GET and a SET).
     DUP_N(u8),
+    /// `return a, f()` / `return a, ...`: RETURN(.0) whose last value is open —
+    /// the call or `...` before it left any number of values, counted from where
+    /// they start. Its own opcode so a plain RETURN never checks for that.
+    RETURN_OPEN(u8),
 }
 
 
@@ -253,6 +257,7 @@ impl Display for OpCode {
             Self::NEED(u) => write!(f, "OP_NEED {}", u),
             Self::RETURN(u) => write!(f, "OP_RETURNx{}", u),
             Self::RETURN_LOCAL { index } => write!(f, "OP_RETURN_LOCAL {}", index),
+            Self::RETURN_OPEN(u) => write!(f, "OP_RETURN_OPENx{}", u),
             Self::POP => write!(f, "OP_POP"),
             Self::POPS(n) => {
                 write!(f, "OP_POPx{}", n)

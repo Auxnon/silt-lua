@@ -168,6 +168,13 @@ fn field_key<'a>(key: &'a Value<'_>) -> std::borrow::Cow<'a, str> {
     }
 }
 
+/// Out of line so the dispatch loop doesn't carry the formatting.
+#[cold]
+#[inline(never)]
+fn too_many_arguments(n: usize) -> SiltError {
+    SiltError::Custom(format!("too many arguments to a call ({n}; at most 255)"))
+}
+
 /// Whether a value is a vector, which indexes like a read-only record.
 #[inline]
 fn is_vector(v: &Value<'_>) -> bool {
@@ -1200,6 +1207,12 @@ pub struct VM<'gc> {
     /// instruction, for [`call_site`](Self::call_site). Saved and restored around each
     /// call, so a native that calls back into script still sees its own caller.
     native_caller: Option<(Gc<'gc, FunctionObject<'gc>>, usize)>,
+    /// Where the values of an open call or `...` start (Lua's `f(g())`,
+    /// `return a, f()`, `{f()}`), for the instruction right after it to count
+    /// them. On the VM rather than a dispatch-loop local: the loop's register
+    /// allocation is sensitive enough that a local touched by several arms slowed
+    /// every benchmark.
+    pending_multiret: Option<usize>,
     /// A top-level run paused so the collector can run (see `Lua::drive`): its frames,
     /// resumed by `VM::resume`, and how to wrap it up once it returns.
     suspended: Option<Vec<CallFrame<'gc>>>,
@@ -1318,6 +1331,7 @@ impl<'gc> VM<'gc> {
             snippet_closure: None,
             arg_scratch: Vec::with_capacity(8),
             native_caller: None,
+            pending_multiret: None,
             suspended: None,
             finish: Finish::Chunk,
             yieldable: false,
@@ -1597,10 +1611,23 @@ impl<'gc> VM<'gc> {
     /// deep recursion; this grows instead.
     #[inline]
     fn ensure_stack(&mut self) {
-        let need = self.stack_count + STACK_HEADROOM;
+        self.ensure_stack_for(0);
+    }
+
+    /// Room for `n` more values than the usual headroom: a native's results or a
+    /// spread can be longer than any frame's own slots.
+    #[inline]
+    fn ensure_stack_for(&mut self, n: usize) {
+        let need = self.stack_count + n + STACK_HEADROOM;
         if self.stack.len() < need {
-            self.stack.resize(need, Value::Nil);
+            self.grow_stack(need);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_stack(&mut self, need: usize) {
+        self.stack.resize(need, Value::Nil);
     }
 
     /// push value to stack
@@ -1743,8 +1770,8 @@ impl<'gc> VM<'gc> {
         self.pop()
     }
 
-    fn popn(&mut self, n: u8) -> Vec<Value<'gc>> {
-        let start = self.stack_count - n as usize;
+    fn popn(&mut self, n: usize) -> Vec<Value<'gc>> {
+        let start = self.stack_count - n;
         let values: Vec<Value<'gc>> = self.stack[start..self.stack_count]
             .iter_mut()
             .map(take)
@@ -2009,7 +2036,8 @@ impl<'gc> VM<'gc> {
         // When the previous instruction was a trailing multiret call (Lua's `f(g())`),
         // this records the stack index where that call's return values begin, so the
         // immediately-following outer CALL can spread them. Consumed (taken) by that CALL.
-        let mut pending_multiret: Option<usize> = None;
+        // never live across a nested run: it is set and consumed by adjacent instructions
+        self.pending_multiret = None;
         // monkey patch for variadic as an argument since CALL op tries to count varibles used
         // body.chunk.print_chunk(None);
         #[cfg(feature = "dev-out")]
@@ -2022,7 +2050,7 @@ impl<'gc> VM<'gc> {
         macro_rules! pause_point {
             () => {
                 if may_pause
-                    && pending_multiret.is_none()
+                    && self.pending_multiret.is_none()
                     && ep.mc.metrics().allocation_debt() > YIELD_DEBT
                 {
                     ip += 1;
@@ -2045,9 +2073,15 @@ impl<'gc> VM<'gc> {
 
             // TODO how much faster would it be to order these ops in order of usage, does match hash? probably.
             match instruction {
-                OpCode::RETURN(_) | OpCode::RETURN_LOCAL { .. } => {
-                    let count = match instruction {
-                        OpCode::RETURN(c) => *c,
+                OpCode::RETURN(_) | OpCode::RETURN_LOCAL { .. } | OpCode::RETURN_OPEN(_) => {
+                    let count: usize = match instruction {
+                        OpCode::RETURN(c) => *c as usize,
+                        // `return a, f()` / `return a, ...`: the trailing call or
+                        // `...` left its values from `base` up; the fixed ones sit below
+                        OpCode::RETURN_OPEN(c) => match self.pending_multiret.take() {
+                            Some(base) => (*c as usize - 1) + (self.stack_count - base),
+                            None => *c as usize,
+                        },
                         OpCode::RETURN_LOCAL { index } => {
                             let v = *frame.get_val(&self.stack, *index);
                             self.push(v);
@@ -2072,7 +2106,7 @@ impl<'gc> VM<'gc> {
                             // behaviour (a script ending in a bare call yields that
                             // call's result); callers rely on it.
                             0 | 1 => self.pop(),
-                            n => self.pop_offset(n as usize),
+                            n => self.pop_offset(n),
                         };
                         // Keep the raw value so a closure returned by the script can be
                         // extracted as a snippet (`ExVal` has no function form).
@@ -2120,8 +2154,8 @@ impl<'gc> VM<'gc> {
                         frame = frames.last_mut().unwrap();
                         code = frame.code();
                         ip = frame.ip;
-                        pending_multiret = Some(snapshot);
-                        self.pushn(vres, count as usize, false);
+                        self.pending_multiret = Some(snapshot);
+                        self.pushn(vres, count, false);
                     } else if multi_return > 1 && count > 1 {
                         // TODO seriously stupid to make a Vec and then slice it
                         let vres = &self.popn(count);
@@ -2146,6 +2180,7 @@ impl<'gc> VM<'gc> {
                         #[cfg(feature = "dev-out")]
                         self.print_stack();
 
+                        self.ensure_stack_for(multi_return as usize);
                         self.pushn(vres, multi_return as usize, false);
                     } else {
                         // The function returned 0 or 1 value (count <= 1). Capture it
@@ -2153,7 +2188,7 @@ impl<'gc> VM<'gc> {
                         let res = match count {
                             0 => Value::Nil,
                             1 => self.pop(),
-                            _ => self.pop_offset(count as usize),
+                            _ => self.pop_offset(count),
                         };
 
                         // Truncate to the original function slot (== local_stack for
@@ -2284,8 +2319,15 @@ impl<'gc> VM<'gc> {
                     // When spread as a call/return argument we forward every overflow
                     // value; otherwise the compiler tells us how many slots to fill
                     // (e.g. `local a = ...` wants exactly one, padding nils if short).
-                    let val_count = if *is_arg { nextra } else { *count };
+                    // `return ...` (count MULTIRET): all of them, and the RETURN
+                    // counts them from here, as after an open call
+                    let open = !*is_arg && *count == crate::code::MULTIRET;
+                    let val_count = if *is_arg || open { nextra } else { *count };
                     let take = val_count.min(nextra);
+                    if open {
+                        self.pending_multiret = Some(self.stack_count);
+                    }
+                    self.ensure_stack_for(val_count as usize);
 
                     #[cfg(feature = "dev-out")]
                     {
@@ -3027,12 +3069,17 @@ impl<'gc> VM<'gc> {
                     // the trailing arg expands to the caller's variadic overflow, so
                     // the compile-time count (which counts `...` as a single arg) is
                     // adjusted by the caller's own overflow.
-                    let ar = if let Some(base) = pending_multiret.take() {
+                    let ar = if let Some(base) = self.pending_multiret.take() {
                         // The trailing argument was a multiret call that left its values
                         // from `base` upward. The real arg count is the fixed args
                         // (arity - 1, the trailing call counted as one) plus however many
-                        // values it produced (stack_count - base).
-                        (((self.stack_count - base) as u8).wrapping_add(arity)).wrapping_sub(1)
+                        // values it produced (stack_count - base). Frames record the
+                        // count in a byte.
+                        let n = (arity as usize - 1) + (self.stack_count - base);
+                        match u8::try_from(n) {
+                            Ok(n) => n,
+                            Err(_) => break Err(too_many_arguments(n)),
+                        }
                     } else if variadic {
                         (arity - 1) + (frame.call_arity - frame.proto.varidic_index)
                     } else {
@@ -3180,16 +3227,17 @@ impl<'gc> VM<'gc> {
                                     NativeReturn::Single(v) => {
                                         self.push(v);
                                         if multiret {
-                                            pending_multiret = Some(base);
+                                            self.pending_multiret = Some(base);
                                         }
                                     }
                                     NativeReturn::Multi(vals) => {
                                         let n = vals.len();
+                                        self.ensure_stack_for(n.max(multi as usize));
                                         for v in vals {
                                             self.push(v);
                                         }
                                         if multiret {
-                                            pending_multiret = Some(base);
+                                            self.pending_multiret = Some(base);
                                         } else {
                                             // adjust to the caller's wanted count
                                             // (`multi`): >1 keeps that many (nil-padded),
@@ -3248,10 +3296,14 @@ impl<'gc> VM<'gc> {
                 OpCode::TABLE_BUILD { count, variadic } => {
                     // Same resolution as a variadic CALL: the trailing `...`
                     // expanded to this frame's overflow at run time.
-                    let n = if *variadic {
-                        (*count - 1) + (frame.call_arity - frame.proto.varidic_index)
+                    let n = if let Some(base) = self.pending_multiret.take() {
+                        // `{a, f()}`: the trailing call left its results from `base` up
+                        (*count as usize - 1) + (self.stack_count - base)
+                    } else if *variadic {
+                        (*count as usize - 1)
+                            + (frame.call_arity - frame.proto.varidic_index) as usize
                     } else {
-                        *count
+                        *count as usize
                     };
                     if let Err(e) = self.build_table(ep, n) {
                         break Err(e);
@@ -3808,8 +3860,8 @@ impl<'gc> VM<'gc> {
     //     Err(SiltError::Unknown)
     // }
 
-    fn build_table(&mut self, ep: &mut Ephemeral<'_, 'gc>, n: u8) -> Result<(), SiltError> {
-        let offset = n as usize + 1;
+    fn build_table(&mut self, ep: &mut Ephemeral<'_, 'gc>, n: usize) -> Result<(), SiltError> {
+        let offset = n + 1;
         let table_point = self.stack_count - offset;
         if let Value::Table(t) = &self.stack[table_point] {
             let t = *t;

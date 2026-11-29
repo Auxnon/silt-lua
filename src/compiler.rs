@@ -445,6 +445,9 @@ pub struct Compiler {
     /// `locals`, name): a local is in scope only after its statement, so the
     /// right-hand side of `local x = x` still sees the outer `x`.
     pending_locals: Vec<(usize, String)>,
+    /// The value just compiled is a parenthesized expression, which Lua cuts to
+    /// one value: `(f())` and `(...)` never spread. Cleared by the next emit.
+    grouped: bool,
     /// This statement is a `global` declaration (its names may take `: T` annotations)
     global_declare_mode: bool,
     labels: HashMap<String, usize>,
@@ -525,6 +528,7 @@ impl Compiler {
             local_count: 1,
             local_declare_mode: false,
             pending_locals: vec![],
+            grouped: false,
             global_declare_mode: false,
             labels: HashMap::new(),
             const_ids: ConstIds::new(),
@@ -665,6 +669,7 @@ impl Compiler {
     }
 
     fn write_code(&mut self, f: FnRef, byte: OpCode, location: TokenCell) -> usize {
+        self.grouped = false;
         #[cfg(feature = "typing")]
         self.tc_effect(f, &byte, location);
         let span = self.span_for(location);
@@ -2961,7 +2966,7 @@ fn generic_for_statement<'c>(
     match remainder.cmp(&0) {
         Ordering::Greater => match f.chunk.read_last_code() {
             // a trailing call can spread to fill the missing slots
-            OpCode::CALL(u, _, v) => {
+            OpCode::CALL(u, _, v) if !this.grouped => {
                 let (u, v) = (*u, *v);
                 f.chunk.patch_last(OpCode::CALL(u, (remainder + 1) as u8, v));
             }
@@ -3001,16 +3006,50 @@ fn return_statement<'c>(
     {
         this.emit_at(f, OpCode::NIL);
     } else {
-        expression(this, mc, f, it, false)?;
+        // a `...` that does not end the list gives one value
+        let saved_multi = this.expected_multi;
+        this.expected_multi = 1;
+        let r = expression(this, mc, f, it, false);
+        this.expected_multi = saved_multi;
+        r?;
         // expression() will set this.expression_count to the number of comma-separated expressions
     }
     this.set_can_multivar_set(true);
+
+    // the last value stands for any number (RETURN_OPEN)
+    let mut open = false;
+    // `return ...` / `return a, ...`: every vararg, counted by the RETURN from
+    // where VARARG left them (count MULTIRET). A script's return yields one.
+    if !this.grouped && matches!(f.chunk.read_last_code(), OpCode::VARARG { .. }) {
+        if this.is_trailing_vararg() {
+            this.set_trailing_vararg(false);
+        }
+        let count = if f.is_script { 1 } else { crate::code::MULTIRET };
+        f.chunk.patch_last(OpCode::VARARG { is_arg: false, count });
+        open = !f.is_script;
+        #[cfg(feature = "typing")]
+        if !f.is_script {
+            this.tc_open_unknown();
+        }
+    }
 
     // `return f(...)` with a single call expression is a tail call: the callee
     // replaces this frame. Only inside functions — the root chunk's frame is
     // what `process` returns from. The call's `multi` is 0 here (an inner call
     // marked MULTIRET is never the last op), so no information is lost.
-    if this.get_expression_count() == 1 && !f.is_script {
+    // `return a, f()`: a call ending a longer list returns all its results too
+    // (Lua). RETURN_OPEN counts them from where the call left them. A script's
+    // own return yields one value, so it is left alone.
+    if this.get_expression_count() > 1 && !f.is_script && !this.grouped {
+        if let OpCode::CALL(a, 0, v) = *f.chunk.read_last_code() {
+            f.chunk.patch_last(OpCode::CALL(a, crate::code::MULTIRET, v));
+            open = true;
+            #[cfg(feature = "typing")]
+            this.tc_open_last_call();
+        }
+    }
+    // `return (f())` gives one value, so it is an ordinary call
+    if this.get_expression_count() == 1 && !f.is_script && !this.grouped {
         match *f.chunk.read_last_code() {
             OpCode::CALL(a, 0, v) => {
                 f.chunk.patch_last(OpCode::TAILCALL(a, v));
@@ -3024,7 +3063,8 @@ fn return_statement<'c>(
     }
 
     // For multiple return values, all expressions are already on the stack
-    this.emit_at(f, OpCode::RETURN(this.get_expression_count()));
+    let n = this.get_expression_count();
+    this.emit_at(f, if open { OpCode::RETURN_OPEN(n) } else { OpCode::RETURN(n) });
     Ok(())
 }
 
@@ -3306,7 +3346,7 @@ fn build_arrow_function<'c>(
         this.eat(it); // 'do'
         block(this, mc, fr2, it)?; // parses statements until `end`, eats `end`
         fr2.end_line = this.last_end_line;
-        if let &OpCode::RETURN(_) = fr2.chunk.code.last().unwrap() {
+        if let &OpCode::RETURN(_) | &OpCode::RETURN_OPEN(_) = fr2.chunk.code.last().unwrap() {
             // an explicit `return` already closed the body
         } else {
             this.drop_last_if(fr2, &OpCode::POP);
@@ -3785,7 +3825,7 @@ fn named_variable<'c>(
                         // we have room so spread the last if possible
                         // let offset = this.current_index - 1;
                         match f.chunk.read_last_code() {
-                            OpCode::CALL(u, _, v) => {
+                            OpCode::CALL(u, _, v) if !this.grouped => {
                                 // the remainder is how much MORE we would need, at least 1 is
                                 // already assumed so we add 1+remainder. Preserve the variadic
                                 // flag already resolved by call()/arguments().
@@ -3988,7 +4028,15 @@ fn grouping<'c>(
         CloseParen,
         this.error_at(SiltError::UnterminatedParenthesis(start.0, start.1))
     );
+    close_group(this, f);
     Ok(())
+}
+
+/// A `)` just closed a parenthesized expression: it is one value, so a call or
+/// `...` inside must not spread into the surrounding list.
+fn close_group(this: &mut Compiler, f: FnRef) {
+    truncate_trailing_vararg(this, f);
+    this.grouped = true;
 }
 
 /// Entered from `grouping` when a `(` is immediately followed by an identifier.
@@ -4078,6 +4126,7 @@ fn grouping_or_arrow<'c>(
                 CloseParen,
                 this.error_at(SiltError::UnterminatedParenthesis(start.0, start.1))
             );
+            close_group(this, f);
             Ok(())
         }
     }
@@ -4118,6 +4167,7 @@ fn finish_grouped_method_call<'c>(
         // `(a:m()) -> …` is contradictory: we already committed to a method call
         return Err(this.error_at(SiltError::InvalidTokenPlacement(Token::ArrowFunction)));
     }
+    close_group(this, f);
     Ok(())
 }
 
@@ -4155,6 +4205,8 @@ fn tabulate<'c>(
     if !matches!(this.peek(it)?, &Token::CloseBrace) {
         this.set_arg_mode(true);
         let mut count = 0;
+        // the last field was a positional call (`{a, f()}`), which then spreads
+        let mut call_last;
         // check if index provided via brackets or ident, otherwise increment our count to build array at the end
         while {
             let start_brace = this.current_location;
@@ -4192,8 +4244,11 @@ fn tabulate<'c>(
                 // `{k = ...}` takes only the first vararg value (Lua truncation).
                 truncate_trailing_vararg(this, f);
                 this.emit_at(f, OpCode::TABLE_INSERT { offset: count });
+                call_last = false;
             } else {
                 count += 1;
+                call_last =
+                    !this.grouped && matches!(f.chunk.read_last_code(), OpCode::CALL(_, 0, _));
             }
 
             match this.peek(it)? {
@@ -4230,6 +4285,13 @@ fn tabulate<'c>(
             let variadic = this.is_trailing_vararg();
             if variadic {
                 this.set_trailing_vararg(false);
+            }
+            // a trailing call keeps all its results; TABLE_BUILD counts them from
+            // where the call left them, as a CALL does for a trailing argument
+            if call_last {
+                if let OpCode::CALL(a, 0, v) = *f.chunk.read_last_code() {
+                    f.chunk.patch_last(OpCode::CALL(a, crate::code::MULTIRET, v));
+                }
             }
             this.emit_at(f, OpCode::TABLE_BUILD { count, variadic });
         }
@@ -4649,8 +4711,12 @@ fn call<'c>(
     // caller's `can_multivar_set`/`arg_mode` (see `arguments()`), a trailing local's getter
     // is drained before we reach this point — so the last emitted opcode truly reflects the
     // final argument (SILT-BUGS.md #1 was the arg-count clobber, not this detection).
-    let trailing_multiret =
-        !trailing_vararg && matches!(f.chunk.read_last_code(), OpCode::CALL(..));
+    // With no arguments the last CALL is the callee itself (`f()()`), which gives
+    // one value.
+    let trailing_multiret = !trailing_vararg
+        && arg_count > 0
+        && !this.grouped
+        && matches!(f.chunk.read_last_code(), OpCode::CALL(..));
     if trailing_multiret {
         // Copy the inner call's fields out (ending the borrow) before patching.
         let patched = match f.chunk.read_last_code() {
