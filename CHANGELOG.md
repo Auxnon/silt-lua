@@ -13,6 +13,12 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Added
 
+- Ray tests in the `vec` library, on a ray given as two vec3s (origin, direction):
+  `ray_plane`, `ray_sphere`, `ray_box`, `ray_triangle`, each returning the distance
+  `t` or nil; plus `reflect` and `lerp`.
+- Type checks follow multiple return values by position: `local a: A, b: B = f()`,
+  `a, b = f()`, `g(x, f())` and `return f()` check each of f's declared results, and
+  `(): (number, ...string)` declares a variadic tail (`---@return T ...` in library files).
 - `table.sort` with an optional comparator (stable).
 - `os.clock` and `os.time`.
 - Number literals: exponents, hex integers and hex floats; decimal integers past 64 bits become floats.
@@ -22,6 +28,9 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 - `VM::call_global`, the `snippet` type, Luau-style unions and annotated globals, LSP library files.
 
 ### Fixed
+
+- `return f()` in a function declaring several results no longer reports a missing
+  `nil` value; `(...number)` in a function type no longer reads `number` as a parameter.
 
 - Table constructors of any size (values are flushed in batches of 50).
 - Repeated number literals share a constant, so large data files compile.

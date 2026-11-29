@@ -4243,6 +4243,17 @@ impl<'gc> VM<'gc> {
             self.register_native_function_to(mc, &mut vec, "dot", crate::vector_lib::dot);
             self.register_native_function_to(mc, &mut vec, "distance", crate::vector_lib::distance);
             self.register_native_function_to(mc, &mut vec, "cross", crate::vector_lib::cross);
+            self.register_native_function_to(mc, &mut vec, "reflect", crate::vector_lib::reflect);
+            self.register_native_function_to(mc, &mut vec, "lerp", crate::vector_lib::lerp);
+            self.register_native_function_to(mc, &mut vec, "ray_plane", crate::vector_lib::ray_plane);
+            self.register_native_function_to(mc, &mut vec, "ray_sphere", crate::vector_lib::ray_sphere);
+            self.register_native_function_to(mc, &mut vec, "ray_box", crate::vector_lib::ray_box);
+            self.register_native_function_to(
+                mc,
+                &mut vec,
+                "ray_triangle",
+                crate::vector_lib::ray_triangle,
+            );
             let vec_t = self.wrap_table(mc, vec);
             self.vec_lib = vec_t;
             self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "vec")), vec_t);

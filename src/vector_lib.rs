@@ -110,3 +110,182 @@ pub fn cross<'l>(_: &mut VM<'l>, _: &Mutation<'l>, (a, b): (Value<'l>, Value<'l>
         )),
     }
 }
+
+/// `v:reflect(n)` — `v` mirrored about the surface with normal `n` (`v - 2(v·n)n`);
+/// `n` should be unit length. 2D or 3D, both operands the same dimension.
+pub fn reflect<'l>(_: &mut VM<'l>, _: &Mutation<'l>, (v, n): (Value<'l>, Value<'l>)) -> InnerResult<'l> {
+    match (v, n) {
+        (Value::Vec2(v), Value::Vec2(n)) => Ok(Value::Vec2(Vec2(v.0 - 2.0 * v.dot(n.0) * n.0))),
+        (Value::Vec3(v), Value::Vec3(n)) => Ok(Value::Vec3(Vec3(v.0 - 2.0 * v.dot(n.0) * n.0))),
+        (Value::Vec2(_) | Value::Vec3(_), _) => Err(bad_other("reflect")),
+        _ => Err(SiltError::Custom(
+            "bad argument #1 to 'reflect' (vec2 or vec3 expected)".into(),
+        )),
+    }
+}
+
+/// `a:lerp(b, t)` — `a + (b - a) * t`; any dimension, `t` unclamped.
+pub fn lerp<'l>(
+    _: &mut VM<'l>,
+    _: &Mutation<'l>,
+    (a, b, t): (Value<'l>, Value<'l>, Value<'l>),
+) -> InnerResult<'l> {
+    let t = num("lerp", 3, &t)?;
+    match (a, b) {
+        (Value::Vec2(a), Value::Vec2(b)) => Ok(Value::Vec2(Vec2(a.lerp(b.0, t)))),
+        (Value::Vec3(a), Value::Vec3(b)) => Ok(Value::Vec3(Vec3(a.lerp(b.0, t)))),
+        (Value::Vec4(a), Value::Vec4(b)) => Ok(Value::Vec4(Vec4(a.lerp(b.0, t)))),
+        (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_), _) => Err(bad_other("lerp")),
+        _ => Err(bad_self("lerp")),
+    }
+}
+
+// ---- rays -----------------------------------------------------------------
+// A ray is an origin `o` and a direction `d`, both vec3; nothing allocates. Each
+// test returns `t`, the distance along the ray to the first place it crosses the
+// surface at or ahead of `o` (`o + d * t` is the point; `t` is in units of `d`,
+// so world distance when `d` is unit length), or nil when it never does. A ray
+// that starts inside a sphere or box reports where it leaves.
+
+fn v3(name: &str, i: usize, v: &Value<'_>) -> Result<glam::Vec3, SiltError> {
+    match v {
+        Value::Vec3(v) => Ok(v.0),
+        other => Err(SiltError::Custom(format!(
+            "bad argument #{i} to '{name}' (vec3 expected, got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+fn num(name: &str, i: usize, v: &Value<'_>) -> Result<f32, SiltError> {
+    match v {
+        Value::Number(n) => Ok(*n as f32),
+        Value::Integer(n) => Ok(*n as f32),
+        other => Err(SiltError::Custom(format!(
+            "bad argument #{i} to '{name}' (number expected, got {})",
+            other.type_name()
+        ))),
+    }
+}
+
+fn hit<'l>(t: Option<f32>) -> InnerResult<'l> {
+    Ok(match t {
+        Some(t) if t.is_finite() => Value::Number(t as f64),
+        _ => Value::Nil,
+    })
+}
+
+/// The nearer non-negative of two crossings `near <= far`, if either is.
+fn ahead(near: f32, far: f32) -> Option<f32> {
+    if near >= 0.0 {
+        Some(near)
+    } else if far >= 0.0 {
+        Some(far)
+    } else {
+        None
+    }
+}
+
+/// `vec.ray_plane(o, d, n, p)` — the plane through point `p` with normal `n`
+/// (either side). Nil when the ray runs parallel to it or points away.
+pub fn ray_plane<'l>(
+    _: &mut VM<'l>,
+    _: &Mutation<'l>,
+    (o, d, n, p): (Value<'l>, Value<'l>, Value<'l>, Value<'l>),
+) -> InnerResult<'l> {
+    const F: &str = "ray_plane";
+    let (o, d, n, p) = (v3(F, 1, &o)?, v3(F, 2, &d)?, v3(F, 3, &n)?, v3(F, 4, &p)?);
+    let denom = n.dot(d);
+    if denom == 0.0 {
+        return hit(None);
+    }
+    let t = n.dot(p - o) / denom;
+    hit((t >= 0.0).then_some(t))
+}
+
+/// `vec.ray_sphere(o, d, c, r)` — the sphere at centre `c` with radius `r`.
+pub fn ray_sphere<'l>(
+    _: &mut VM<'l>,
+    _: &Mutation<'l>,
+    (o, d, c, r): (Value<'l>, Value<'l>, Value<'l>, Value<'l>),
+) -> InnerResult<'l> {
+    const F: &str = "ray_sphere";
+    let (o, d, c, r) = (v3(F, 1, &o)?, v3(F, 2, &d)?, v3(F, 3, &c)?, num(F, 4, &r)?);
+    // |o + d t - c|² = r²  →  a t² + 2 b t + k = 0
+    let a = d.length_squared();
+    if a == 0.0 {
+        return hit(None);
+    }
+    let oc = o - c;
+    let b = oc.dot(d);
+    let k = oc.length_squared() - r * r;
+    let disc = b * b - a * k;
+    if disc < 0.0 {
+        return hit(None);
+    }
+    let s = disc.sqrt();
+    hit(ahead((-b - s) / a, (-b + s) / a))
+}
+
+/// `vec.ray_box(o, d, lo, hi)` — the axis-aligned box spanning corners `lo`
+/// and `hi` (slab test).
+pub fn ray_box<'l>(
+    _: &mut VM<'l>,
+    _: &Mutation<'l>,
+    (o, d, lo, hi): (Value<'l>, Value<'l>, Value<'l>, Value<'l>),
+) -> InnerResult<'l> {
+    const F: &str = "ray_box";
+    let (o, d, lo, hi) = (v3(F, 1, &o)?, v3(F, 2, &d)?, v3(F, 3, &lo)?, v3(F, 4, &hi)?);
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    let mut near = f32::NEG_INFINITY;
+    let mut far = f32::INFINITY;
+    for axis in 0..3 {
+        let (o, d, lo, hi) = (o[axis], d[axis], lo[axis], hi[axis]);
+        if d == 0.0 {
+            // parallel to this slab: inside it or never
+            if o < lo || o > hi {
+                return hit(None);
+            }
+            continue;
+        }
+        let (t1, t2) = ((lo - o) / d, (hi - o) / d);
+        near = near.max(t1.min(t2));
+        far = far.min(t1.max(t2));
+    }
+    if near > far {
+        return hit(None);
+    }
+    hit(ahead(near, far))
+}
+
+/// `vec.ray_triangle(o, d, a, b, c)` — the triangle with corners `a`, `b`, `c`,
+/// from either side (Möller–Trumbore).
+pub fn ray_triangle<'l>(
+    _: &mut VM<'l>,
+    _: &Mutation<'l>,
+    (o, d, a, b, c): (Value<'l>, Value<'l>, Value<'l>, Value<'l>, Value<'l>),
+) -> InnerResult<'l> {
+    const F: &str = "ray_triangle";
+    let (o, d) = (v3(F, 1, &o)?, v3(F, 2, &d)?);
+    let (a, b, c) = (v3(F, 3, &a)?, v3(F, 4, &b)?, v3(F, 5, &c)?);
+    let (e1, e2) = (b - a, c - a);
+    let p = d.cross(e2);
+    let det = e1.dot(p);
+    // parallel to the triangle's plane (or a degenerate triangle), relative to scale
+    if det.abs() <= f32::EPSILON * e1.length() * e2.length() * d.length() {
+        return hit(None);
+    }
+    let inv = 1.0 / det;
+    let s = o - a;
+    let u = s.dot(p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return hit(None);
+    }
+    let q = s.cross(e1);
+    let v = d.dot(q) * inv;
+    if v < 0.0 || u + v > 1.0 {
+        return hit(None);
+    }
+    let t = e2.dot(q) * inv;
+    hit((t >= 0.0).then_some(t))
+}
