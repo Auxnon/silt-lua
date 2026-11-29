@@ -85,6 +85,93 @@ pub fn table_insert<'lua>(
     Ok(Value::Nil)
 }
 
+/// `table.sort(t [, comp])`: sort `t[1..#t]` in place, by `<` or by `comp(a, b)`
+/// (true when `a` must come before `b`). A stable merge sort, so an error from a
+/// comparison (or from comparing mismatched types) stops the sort and propagates,
+/// and an inconsistent comparator yields some order rather than a panic. The
+/// values are read out first, so a comparator may look at `t` while it runs.
+pub fn table_sort<'lua>(
+    vm: &mut VM<'lua>,
+    mc: &Mutation<'lua>,
+    args: &[Value<'lua>],
+) -> Result<Vec<Value<'lua>>, SiltError> {
+    let t = match args.first() {
+        Some(Value::Table(t)) => *t,
+        Some(v) => return Err(SiltError::VmNonTableOperations(v.to_error())),
+        None => return Err(SiltError::VmNonTableOperations(Value::Nil.to_error())),
+    };
+    let comp = match args.get(1) {
+        None | Some(Value::Nil) => None,
+        Some(f @ (Value::Closure(_) | Value::Function(_) | Value::NativeFunction(_))) => Some(f.clone()),
+        Some(v) => {
+            return Err(SiltError::Custom(format!(
+                "bad argument #2 to 'sort' (function expected, got {})",
+                v.to_error()
+            )))
+        }
+    };
+    let mut items: Vec<Value<'lua>> = {
+        let b = t.borrow();
+        (1..=b.border()).map(|i| b.get_value(&Value::Integer(i))).collect()
+    };
+    let mut less = |a: &Value<'lua>, b: &Value<'lua>| -> Result<bool, SiltError> {
+        match &comp {
+            None => VM::is_less(a, b),
+            Some(f) => Ok(VM::is_truthy(&vm.call_protected(mc, f.clone(), &[a.clone(), b.clone()])?)),
+        }
+    };
+    merge_sort(&mut items, &mut less)?;
+    let mut b = t.borrow_mut(mc);
+    for (i, v) in items.into_iter().enumerate() {
+        b.set(Value::Integer(i as i64 + 1), v);
+    }
+    Ok(vec![])
+}
+
+/// Stable top-down merge sort with a fallible `less`.
+fn merge_sort<T: Clone, E>(
+    v: &mut [T],
+    less: &mut impl FnMut(&T, &T) -> Result<bool, E>,
+) -> Result<(), E> {
+    let n = v.len();
+    if n < 2 {
+        return Ok(());
+    }
+    if n <= 12 {
+        // insertion sort for short runs
+        for i in 1..n {
+            let mut j = i;
+            while j > 0 && less(&v[j], &v[j - 1])? {
+                v.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        return Ok(());
+    }
+    let mid = n / 2;
+    merge_sort(&mut v[..mid], less)?;
+    merge_sort(&mut v[mid..], less)?;
+    let left = v[..mid].to_vec();
+    let right = v[mid..].to_vec();
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < left.len() && j < right.len() {
+        // take from the right only when strictly less: stable
+        if less(&right[j], &left[i])? {
+            v[k] = right[j].clone();
+            j += 1;
+        } else {
+            v[k] = left[i].clone();
+            i += 1;
+        }
+        k += 1;
+    }
+    for x in left[i..].iter().chain(&right[j..]) {
+        v[k] = x.clone();
+        k += 1;
+    }
+    Ok(())
+}
+
 pub fn table_remove<'lua>(
     _: &mut VM,
     mc: &Mutation<'lua>,

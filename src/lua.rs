@@ -3450,7 +3450,7 @@ impl<'gc> VM<'gc> {
     // }
 
     #[inline]
-    fn is_truthy(v: &Value) -> bool {
+    pub(crate) fn is_truthy(v: &Value) -> bool {
         match v {
             Value::Bool(b) => *b,
             Value::Nil => false,
@@ -3485,7 +3485,7 @@ impl<'gc> VM<'gc> {
     }
 
     #[inline]
-    fn is_less(l: &Value, r: &Value) -> Result<bool, SiltError> {
+    pub(crate) fn is_less(l: &Value, r: &Value) -> Result<bool, SiltError> {
         Ok(match (l, r) {
             (Value::Number(left), Value::Number(right)) => left < right,
             (Value::Integer(left), Value::Integer(right)) => left < right,
@@ -4148,6 +4148,7 @@ impl<'gc> VM<'gc> {
         let mut table = self.raw_table();
         self.register_native_function_to(mc, &mut table, "insert", crate::standard::table_insert);
         self.register_native_function_to(mc, &mut table, "remove", crate::standard::table_remove);
+        self.register_native_multi_function_to(mc, &mut table, "sort", crate::standard::table_sort);
         self.register_native_multi_function_to(mc, &mut table, "concat", crate::standard::table_concat);
         self.register_native_multi_function_to(mc, &mut table, "unpack", crate::standard::table_unpack);
         let t = self.wrap_table(mc, table);
