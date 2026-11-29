@@ -212,7 +212,12 @@ impl<'c> Lexer<'c> {
         } else {
             self.set_start();
         }
+        let first = self.peek().copied();
         self.eat();
+        if !prefix_dot && first == Some('0') && matches!(self.peek(), Some('x' | 'X')) {
+            self.eat();
+            return self.hex_number();
+        }
         let mut is_float = prefix_dot;
         let mut strip = false;
         while self.current < self.end {
@@ -233,6 +238,24 @@ impl<'c> Lexer<'c> {
                         is_float = true;
                         self.eat();
                     }
+                    // exponent: `1e21`, `2.5E-3`
+                    'e' | 'E' => {
+                        is_float = true;
+                        self.eat();
+                        if matches!(self.peek(), Some('+' | '-')) {
+                            self.eat();
+                        }
+                        if !matches!(self.peek(), Some('0'..='9')) {
+                            return self.error(SiltError::InvalidNumber(self.get_sofar()));
+                        }
+                        while matches!(self.peek(), Some('0'..='9')) {
+                            self.eat();
+                        }
+                        if matches!(self.peek(), Some('a'..='z' | 'A'..='Z' | '_' | '.')) {
+                            return self.error(SiltError::InvalidNumber(self.get_sofar()));
+                        }
+                        break;
+                    }
                     'a'..='z' | 'A'..='Z' => {
                         return self.error(SiltError::InvalidNumber(self.get_sofar()));
                     }
@@ -242,30 +265,90 @@ impl<'c> Lexer<'c> {
             }
         }
         let cc = &self.source[self.start_token..self.current];
+        let cc = if strip { cc.replace('_', "") } else { cc.to_string() };
         if is_float {
-            let n = match if strip {
-                cc.replace("_", "").parse::<f64>()
-            } else {
-                cc.parse::<f64>()
-            } {
-                Ok(n) => n,
-                Err(_) => {
-                    return self.error(SiltError::NotANumber(cc.to_string()));
-                }
-            };
-            self.send(Token::Number(n))
+            match cc.parse::<f64>() {
+                Ok(n) => self.send(Token::Number(n)),
+                Err(_) => self.error(SiltError::NotANumber(cc)),
+            }
         } else {
-            let n = match if strip {
-                cc.replace("_", "").parse::<i64>()
-            } else {
-                cc.parse::<i64>()
-            } {
-                Ok(n) => n,
-                Err(_) => {
-                    return self.error(SiltError::NotANumber(cc.to_string()));
+            match cc.parse::<i64>() {
+                Ok(n) => self.send(Token::Integer(n)),
+                // too big for an integer: a float, as in Lua
+                Err(_) => match cc.parse::<f64>() {
+                    Ok(n) => self.send(Token::Number(n)),
+                    Err(_) => self.error(SiltError::NotANumber(cc)),
+                },
+            }
+        }
+    }
+
+    /// The rest of a hex literal, after its `0x`: an integer (wrapping past 64
+    /// bits, as in Lua, so `0xFFFFFFFFFFFFFFFF` is -1) or, with a `.` or a binary
+    /// `p` exponent, a float (`0x1p4` is 16.0, `0x.8` is 0.5).
+    fn hex_number(&mut self) -> TokenOption {
+        let mut int: u64 = 0;
+        let mut mantissa: f64 = 0.0;
+        let mut exp: i32 = 0;
+        let mut digits = 0;
+        let mut is_float = false;
+        let mut seen_dot = false;
+        loop {
+            match self.peek().copied() {
+                Some(c) if c.is_ascii_hexdigit() => {
+                    let d = c.to_digit(16).unwrap();
+                    int = int.wrapping_mul(16).wrapping_add(d as u64);
+                    mantissa = mantissa * 16.0 + d as f64;
+                    if seen_dot {
+                        exp -= 4;
+                    }
+                    digits += 1;
+                    self.eat();
                 }
+                Some('.') if !seen_dot => {
+                    seen_dot = true;
+                    is_float = true;
+                    self.eat();
+                }
+                _ => break,
+            }
+        }
+        if digits == 0 {
+            return self.error(SiltError::InvalidNumber(self.get_sofar()));
+        }
+        if matches!(self.peek(), Some('p' | 'P')) {
+            is_float = true;
+            self.eat();
+            let neg = match self.peek() {
+                Some('-') => {
+                    self.eat();
+                    true
+                }
+                Some('+') => {
+                    self.eat();
+                    false
+                }
+                _ => false,
             };
-            return self.send(Token::Integer(n));
+            let mut e: i32 = 0;
+            let mut any = false;
+            while let Some(c) = self.peek().copied().filter(char::is_ascii_digit) {
+                e = e.saturating_mul(10).saturating_add(c as i32 - '0' as i32);
+                any = true;
+                self.eat();
+            }
+            if !any {
+                return self.error(SiltError::InvalidNumber(self.get_sofar()));
+            }
+            exp = exp.saturating_add(if neg { -e } else { e });
+        }
+        if matches!(self.peek(), Some('a'..='z' | 'A'..='Z' | '_' | '.')) {
+            return self.error(SiltError::InvalidNumber(self.get_sofar()));
+        }
+        if is_float {
+            self.send(Token::Number(mantissa * 2f64.powi(exp)))
+        } else {
+            self.send(Token::Integer(int as i64))
         }
     }
 
@@ -276,8 +359,9 @@ impl<'c> Lexer<'c> {
         self.eat();
         self.start_token = self.current;
         // Quoted strings decode escape sequences (long-bracket strings do not).
-        // We accumulate decoded characters rather than slicing the raw source.
-        let mut out = String::new();
+        // Decoded into bytes, since `\ddd` and `\xHH` name bytes (`"\xE2\x82\xAC"`
+        // is "€"); the result must be valid UTF-8, as silt strings are `str`.
+        let mut out: Vec<u8> = Vec::new();
         while self.current < self.end {
             let c = match self.peek() {
                 Some(c) => *c,
@@ -287,11 +371,11 @@ impl<'c> Lexer<'c> {
                 '\n' => return self.error(SiltError::UnterminatedString),
                 '\'' if apos => {
                     self.eat();
-                    return self.send(Token::StringLiteral(out.into_boxed_str()));
+                    return self.finish_string(out);
                 }
                 '"' if !apos => {
                     self.eat();
-                    return self.send(Token::StringLiteral(out.into_boxed_str()));
+                    return self.finish_string(out);
                 }
                 '\\' => {
                     self.eat(); // consume the backslash
@@ -299,8 +383,94 @@ impl<'c> Lexer<'c> {
                         Some(e) => *e,
                         None => return self.error(SiltError::UnterminatedString),
                     };
-                    // Bare-minimum escape set (single-character escapes). The more
-                    // involved \xHH, \ddd, \u{XXXX} and \z forms are not handled yet.
+                    match e {
+                        // \ddd: up to three decimal digits, one byte
+                        '0'..='9' => {
+                            let mut n: u32 = 0;
+                            for _ in 0..3 {
+                                match self.peek().copied().filter(char::is_ascii_digit) {
+                                    Some(d) => {
+                                        n = n * 10 + (d as u32 - '0' as u32);
+                                        self.eat();
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if n > 255 {
+                                return self.error(SiltError::Custom(format!(
+                                    "decimal escape too large: \\{n}"
+                                )));
+                            }
+                            out.push(n as u8);
+                            continue;
+                        }
+                        // \xHH: exactly two hex digits, one byte
+                        'x' => {
+                            self.eat();
+                            let mut n: u32 = 0;
+                            for _ in 0..2 {
+                                match self.peek().copied().filter(char::is_ascii_hexdigit) {
+                                    Some(d) => {
+                                        n = n * 16 + d.to_digit(16).unwrap();
+                                        self.eat();
+                                    }
+                                    None => {
+                                        return self.error(SiltError::Custom(
+                                            "hexadecimal digit expected in \\x escape".into(),
+                                        ))
+                                    }
+                                }
+                            }
+                            out.push(n as u8);
+                            continue;
+                        }
+                        // \u{XXX}: a code point, written as UTF-8
+                        'u' => {
+                            self.eat();
+                            if self.peek() != Some(&'{') {
+                                return self.error(SiltError::Custom("missing '{' in \\u{xxxx}".into()));
+                            }
+                            self.eat();
+                            let mut n: u32 = 0;
+                            let mut any = false;
+                            while let Some(d) = self.peek().copied().filter(char::is_ascii_hexdigit) {
+                                n = n.saturating_mul(16).saturating_add(d.to_digit(16).unwrap());
+                                any = true;
+                                self.eat();
+                            }
+                            if !any || self.peek() != Some(&'}') {
+                                return self.error(SiltError::Custom("malformed \\u{xxxx} escape".into()));
+                            }
+                            self.eat();
+                            match char::from_u32(n) {
+                                Some(ch) => {
+                                    let mut buf = [0; 4];
+                                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                                }
+                                None => {
+                                    return self.error(SiltError::Custom(format!(
+                                        "\\u{{{n:X}}} is not a valid code point"
+                                    )))
+                                }
+                            }
+                            continue;
+                        }
+                        // \z: skip the following whitespace, newlines included
+                        'z' => {
+                            self.eat();
+                            while let Some(&w) = self.peek() {
+                                if !w.is_whitespace() {
+                                    break;
+                                }
+                                self.eat();
+                                if w == '\n' {
+                                    self.new_line();
+                                }
+                            }
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let decoded = match e {
                         'n' => Some('\n'),
                         't' => Some('\t'),
@@ -308,7 +478,6 @@ impl<'c> Lexer<'c> {
                         '\\' => Some('\\'),
                         '"' => Some('"'),
                         '\'' => Some('\''),
-                        '0' => Some('\0'),
                         'a' => Some('\u{07}'), // bell
                         'b' => Some('\u{08}'), // backspace
                         'f' => Some('\u{0C}'), // form feed
@@ -318,18 +487,29 @@ impl<'c> Lexer<'c> {
                     match decoded {
                         Some(ch) => {
                             self.eat();
-                            out.push(ch);
+                            out.push(ch as u8);
                         }
                         None => return self.error(SiltError::UnexpectedCharacter(e)),
                     }
                 }
                 _ => {
                     self.eat();
-                    out.push(c);
+                    let mut buf = [0; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                 }
             }
         }
         self.error(SiltError::UnterminatedString)
+    }
+
+    /// A quoted string's decoded bytes as a token: they must be UTF-8.
+    fn finish_string(&mut self, out: Vec<u8>) -> TokenOption {
+        match String::from_utf8(out) {
+            Ok(s) => self.send(Token::StringLiteral(s.into_boxed_str())),
+            Err(_) => self.error(SiltError::Custom(
+                "escapes make this string invalid UTF-8 (silt strings are UTF-8)".into(),
+            )),
+        }
     }
 
     /// A long bracket string, `[[ … ]]` or `[==[ … ]==]`, with its first `[` eaten. As in
