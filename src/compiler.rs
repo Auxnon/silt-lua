@@ -441,6 +441,11 @@ pub struct Compiler {
     local_count: usize,
     /// This statement is a local declaration
     local_declare_mode: bool,
+    /// The statement just compiled was an assignment or a `:=` declaration, which
+    /// an implicit return must not return (see `expression_statement`).
+    not_an_expression: bool,
+    /// The next prefix parsed opens an expression statement (see `named_variable`).
+    at_statement_start: bool,
     /// Locals a `local` statement has reserved but not yet named (index into
     /// `locals`, name): a local is in scope only after its statement, so the
     /// right-hand side of `local x = x` still sees the outer `x`.
@@ -527,6 +532,8 @@ impl Compiler {
             local_offset: vec![],
             local_count: 1,
             local_declare_mode: false,
+            not_an_expression: false,
+            at_statement_start: false,
             pending_locals: vec![],
             grouped: false,
             global_declare_mode: false,
@@ -1626,6 +1633,10 @@ impl Compiler {
             return Err(self.error_at(SiltError::InvalidTokenPlacement(tok)));
         }
         let can_assign = precedence <= Precedence::Assignment;
+        // only the variable that opens a statement may be declared with `:=`
+        let is_ident = matches!(t, Token::Identifier(_));
+        let at_start = std::mem::take(&mut self.at_statement_start);
+        self.at_statement_start = at_start && is_ident;
         (rule.prefix)(self, mc, f, it, can_assign)?;
 
         self.infix_loop(mc, f, it, precedence)?;
@@ -3272,12 +3283,18 @@ fn expression_statement<'c>(
     // let i3 = i2.0.clone();
     // println!("we start at {}", i3);
 
+    this.at_statement_start = true;
     expression(this, mc, f, it, false)?;
+    this.at_statement_start = false;
 
-    // Mark that the last statement was an expression for implicit returns
-    this.last_was_expression = true;
+    // Mark that the last statement was an expression for implicit returns.
+    // Assignments and `x := …` come through here too, but aren't expressions.
+    // A statement that leaves nothing to pop (an assignment, `local x`) has no
+    // value to return either.
+    let nothing_left = this.flip_override_pop();
+    this.last_was_expression = !std::mem::take(&mut this.not_an_expression) && !nothing_left;
 
-    if !this.flip_override_pop() {
+    if !nothing_left {
         // For implicit returns, we might want to keep the value(s) on the stack
         // if this is the last statement in a function, but we can't know that here
         // The function compilation will handle this by checking last_was_expression
@@ -3626,30 +3643,8 @@ fn named_variable<'c>(
     can_assign: bool,
 ) -> Catch {
     devnote!(this it "-> named_variables");
+    let at_start = std::mem::take(&mut this.at_statement_start);
     let t = this.copy_store()?;
-
-    // declare shortcut only valid if we're above scope 0 otherwise it's redundant
-    // TODO should we send a warning that 0 scoped declares are redundant?
-    if this.scope_depth > 0
-        && if let Token::Op(Operator::ColonEquals) = this.peek(it)? {
-            true
-        } else {
-            false
-        }
-    {
-        if let Token::Identifier(ident) = t {
-            // short declare
-            add_local(this, ident)?;
-            this.override_pop();
-
-            this.local_declare_mode = true;
-            // this.eat(it);
-            // expression(this, f, it, false)?;
-        } else {
-            unreachable!()
-        }
-        return Ok(());
-    };
 
     // ident getter/setter gather for 1 variable, then continue on our while loop to check for
     // more. This should usually only hit for multi var assignment
@@ -3673,8 +3668,11 @@ fn named_variable<'c>(
 
     #[cfg(feature = "typing")]
     let name = if let Token::Identifier(ident) = &t { ident.clone() } else { String::new() };
+    // the names gathered, in case `:=` turns them into a declaration
+    let mut names: Vec<String> = Vec::new();
     let ops = if let Token::Identifier(ident) = t {
         // devout!("assigning to identifier: {}", ident);
+        names.push(ident.clone());
         if this.local_declare_mode {
             declare_pending_local(this, ident)?
         } else {
@@ -3715,6 +3713,7 @@ fn named_variable<'c>(
                 #[cfg(feature = "typing")]
                 let name = if let Token::Identifier(ident) = &t { ident.clone() } else { String::new() };
                 let ops = if let Token::Identifier(ident) = t {
+                    names.push(ident.clone());
                     if this.local_declare_mode {
                         declare_pending_local(this, ident)?
                     } else {
@@ -3790,8 +3789,49 @@ fn named_variable<'c>(
      *
      *
      */
+    // `a, b := …` (Go's short declaration) declares new locals, exactly as
+    // `local a, b = …` would. The names were gathered as assignment targets, so
+    // trade them for pending locals; they come into scope after the statement.
+    let short_declare = matches!(this.peek(it)?, Token::Op(Operator::ColonEquals));
+    let assigning = short_declare || matches!(this.peek(it)?, Token::Assign);
+    let pending_mark = this.pending_locals.len();
+    if short_declare {
+        if !at_start || this.local_declare_mode || this.var_stack.len() != names.len() {
+            let tok = this.peek(it)?.clone();
+            return Err(this.error_at(if at_start {
+                SiltError::InvalidAssignment(tok)
+            } else {
+                SiltError::ShortDeclareNotStatement
+            }));
+        }
+        this.var_stack.clear();
+        for n in names {
+            declare_pending_local(this, n)?;
+            this.var_stack.push(None);
+        }
+        this.local_declare_mode = true;
+    }
+    let r = assign_or_get(this, mc, f, it, can_assign);
+    if short_declare {
+        name_pending_locals(this, pending_mark);
+    }
+    if assigning {
+        this.not_an_expression = true;
+    }
+    r
+}
+
+/// The rest of `named_variable`: the targets are on `var_stack`; assign to them
+/// (`=` or `:=`), or read them.
+fn assign_or_get<'c>(
+    this: &mut Compiler,
+    mc: &Mutation<'c>,
+    f: FnRef<'_, 'c>,
+    it: &mut Peekable<Lexer>,
+    can_assign: bool,
+) -> Catch {
     match this.peek(it)? {
-        Token::Assign => {
+        Token::Assign | Token::Op(Operator::ColonEquals) => {
             if can_assign {
             #[allow(unused_variables)]
             let declaring = this.local_declare_mode;
