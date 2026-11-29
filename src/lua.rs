@@ -726,6 +726,7 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "pairs",
     "ipairs",
     "table",
+    "os",
     "math",
     "string",
     #[cfg(feature = "vector")]
@@ -4153,6 +4154,13 @@ impl<'gc> VM<'gc> {
         self.register_native_multi_function_to(mc, &mut table, "unpack", crate::standard::table_unpack);
         let t = self.wrap_table(mc, table);
         self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "table")), t);
+
+        // os: just the clocks (no files, processes or environment)
+        let mut os = self.raw_table();
+        self.register_native_function_to(mc, &mut os, "clock", crate::standard::os_clock);
+        self.register_native_function_to(mc, &mut os, "time", crate::standard::os_time);
+        let os = self.wrap_table(mc, os);
+        self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "os")), os);
 
         // math library
         let mut math = self.raw_table();

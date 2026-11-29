@@ -20,6 +20,26 @@ fn make_native_multi<'gc>(
     Value::NativeFunction(Gc::new(mc, WrappedFn::new(Rc::new(NativeFunctionRaw::new_multi(f)))))
 }
 
+/// `os.clock()`: seconds since the program started, from a monotonic clock (Lua's
+/// is processor time, which std can't read; for timing code the two agree).
+pub fn os_clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'lua> {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    Ok(Value::Number(START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()))
+}
+
+/// `os.time()`: whole seconds since the Unix epoch. The table form
+/// (`os.time{year=...}`) is not supported.
+pub fn os_time<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    if !matches!(args.first(), None | Some(Value::Nil)) {
+        return Err(SiltError::Custom("os.time with a date table is not supported".into()));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Ok(Value::Integer(secs))
+}
+
 pub fn clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'lua> {
     Ok(Value::Number(
         std::time::SystemTime::now()
@@ -30,28 +50,14 @@ pub fn clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'
 }
 
 pub fn print<'lua>(vm: &mut VM<'lua>, mc: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    // As in Lua: each value as `tostring` gives it (so `__tostring` applies and
+    // strings are unquoted), separated by tabs.
     let mut parts = Vec::with_capacity(args.len());
     for v in &args {
-        // A userdata with `__tostring` prints via that metamethod; everything else uses
-        // its `Display` (which shows `table: 0xADDR` etc. for other reference types).
-        let part = match v {
-            Value::UserData(ud) => match crate::userdata::vm_integration::call_meta_method(
-                vm,
-                mc,
-                *ud,
-                crate::userdata::MetaMethod::ToString,
-                &[v.clone()],
-            ) {
-                Ok(res) => res.coerce_string(),
-                Err(SiltError::MetaMethodMissing(_)) => v.to_string(),
-                Err(e) => return Err(e),
-            },
-            _ => v.to_string(),
-        };
-        parts.push(part);
+        parts.push(tostring(vm, mc, vec![v.clone()])?.coerce_string());
     }
     let s = parts.join("\t");
-    println!("> {}", s);
+    println!("{}", s);
 
     // Route to the JS console when built as a standalone wasm module.
     #[cfg(feature = "wasm")]

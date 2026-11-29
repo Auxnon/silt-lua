@@ -293,13 +293,11 @@ fn main() {
             }
             src
         }
-        Some(path) => match std::fs::read_to_string(path) {
-            Ok(f) => f,
-            Err(e) => {
-                println!("Invalid file path {}", e.to_string());
-                return;
-            }
-        },
+        Some(_) => {
+            // `silt a.lua b.lua ...`: run each file in order, in one VM, each as
+            // its own chunk named by its path (as Petrichor loads scripts/*.lua)
+            std::process::exit(run_files(&args[1..]));
+        }
         None => {
             repl::run(theme);
             return;
@@ -392,15 +390,37 @@ fn main() {
     }
 }
 
+/// Run `paths` in order in one VM, like `lua` does a single file: return values
+/// are ignored, and the first error goes to stderr and stops the run (exit 1).
+fn run_files(paths: &[String]) -> i32 {
+    let mut compiler = Compiler::new_with_flags(true, true, false);
+    let mut lua = Lua::new_with_standard();
+    for path in paths {
+        let source = match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("silt: cannot open {path}: {e}");
+                return 1;
+            }
+        };
+        if let Err(e) = lua.run(Some(path.as_str()), &source, &mut compiler) {
+            eprintln!("silt: {}", e.to_string());
+            return 1;
+        }
+    }
+    0
+}
+
 fn print_help() {
     println!(
         "silt {} — a Lua interpreter in pure Rust
 
 USAGE:
-    silt [OPTIONS] [FILE]
+    silt [OPTIONS] [FILE...]
 
 ARGS:
-    <FILE>             Path to a Lua script to run (none: start the REPL)
+    <FILE...>          Lua scripts to run, in order, in one VM; each is its own
+                       chunk, named by its path (none: start the REPL)
 
 OPTIONS:
     -r, --run <LUA>    Run a Lua program string directly
@@ -413,10 +433,13 @@ OPTIONS:
 EXAMPLES:
     silt
     silt script.lua
+    silt lib.lua game.lua tests.lua
     silt --run \"return 1 + 2\"
     silt -r 'print(\"hello\")'
 
-The final returned value is printed after a separator line.",
+Files run like `lua`'s: return values are ignored, and an error goes to stderr
+and exits with status 1. With --run, the returned value is printed after a
+separator line.",
         env!("CARGO_PKG_VERSION")
     );
 }
