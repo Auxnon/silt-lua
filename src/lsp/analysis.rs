@@ -313,6 +313,67 @@ impl<'s> Walker<'s> {
         });
     }
 
+    /// A destructuring pattern at `i` (`{x, y = py: T}` or `[a, b]`): define each
+    /// name it binds (in a rename, the name after `=`; the key is a field) and
+    /// return the index after its close.
+    fn pattern(&mut self, mut i: usize, kind: SymbolKind) -> usize {
+        let named = matches!(self.toks.get(i).map(|t| &t.token), Some(Token::OpenBrace));
+        let close = if named { Token::CloseBrace } else { Token::CloseBracket };
+        i += 1;
+        loop {
+            match self.toks.get(i).map(|t| t.token.clone()) {
+                Some(t) if is_ident(&t) => {
+                    let mut name_i = i;
+                    i += 1;
+                    if named
+                        && matches!(self.toks.get(i).map(|t| &t.token), Some(Token::Assign))
+                        && self.toks.get(i + 1).is_some_and(|t| is_ident(&t.token))
+                    {
+                        name_i = i + 1;
+                        i += 2;
+                    }
+                    let id = self.define(name_i, kind);
+                    if matches!(self.toks.get(i).map(|t| &t.token), Some(Token::Colon)) {
+                        let ts = i + 1;
+                        i = skip_type(&self.toks, ts);
+                        if let Some(id) = id {
+                            self.an.symbols[id].ty = Some(text_between(self.source, &self.toks, ts, i));
+                        }
+                    }
+                }
+                Some(Token::Comma) => i += 1,
+                Some(t) if t == close => return i + 1,
+                _ => return i,
+            }
+        }
+    }
+
+    /// Does the `{` or `[` at `i` open a pattern declared with `:=`?
+    fn short_declare_pattern_at(&self, i: usize) -> bool {
+        let (open, close) = match self.toks.get(i).map(|t| &t.token) {
+            Some(Token::OpenBrace) => (Token::OpenBrace, Token::CloseBrace),
+            Some(Token::OpenBracket) => (Token::OpenBracket, Token::CloseBracket),
+            _ => return false,
+        };
+        let mut depth = 0i32;
+        let mut j = i;
+        while let Some(t) = self.toks.get(j) {
+            if t.token == open {
+                depth += 1;
+            } else if t.token == close {
+                depth -= 1;
+                if depth == 0 {
+                    return matches!(
+                        self.toks.get(j + 1).map(|t| &t.token),
+                        Some(Token::Op(Operator::ColonEquals))
+                    );
+                }
+            }
+            j += 1;
+        }
+        false
+    }
+
     /// `( params )` at `i` (pointing at `(`): define parameters, return the
     /// index after `)` and the parameter text.
     fn params(&mut self, mut i: usize) -> (usize, String) {
@@ -333,6 +394,12 @@ impl<'s> Walker<'s> {
                             self.an.symbols[id].ty =
                                 Some(text_between(self.source, &self.toks, ty_start, i));
                         }
+                    }
+                }
+                Some(Token::OpenBrace | Token::OpenBracket) => {
+                    i = self.pattern(i, SymbolKind::Parameter);
+                    if matches!(self.toks.get(i).map(|t| &t.token), Some(Token::Colon)) {
+                        i = skip_type(&self.toks, i + 1);
                     }
                 }
                 Some(Token::VarArg) => {
@@ -390,6 +457,14 @@ impl<'s> Walker<'s> {
                             self.an.symbols[id].returns = returns;
                         }
                         i = j;
+                        continue;
+                    }
+                    // local {x, y} = … / local [a, b] = …
+                    if matches!(
+                        self.toks.get(i + 1).map(|t| &t.token),
+                        Some(Token::OpenBrace | Token::OpenBracket)
+                    ) {
+                        i = self.pattern(i + 1, SymbolKind::Local);
                         continue;
                     }
                     // local a[: T], b[: U] [= …]  — names are defined in the current scope
@@ -510,9 +585,17 @@ impl<'s> Walker<'s> {
                     self.open_scope(off);
                     self.for_pending = true;
                     let mut j = i + 1;
-                    while let Some(Token::Identifier(_)) = self.toks.get(j).map(|t| &t.token) {
-                        self.define(j, SymbolKind::LoopVariable);
-                        j += 1;
+                    loop {
+                        match self.toks.get(j).map(|t| &t.token) {
+                            Some(Token::Identifier(_)) => {
+                                self.define(j, SymbolKind::LoopVariable);
+                                j += 1;
+                            }
+                            Some(Token::OpenBrace | Token::OpenBracket) => {
+                                j = self.pattern(j, SymbolKind::LoopVariable);
+                            }
+                            _ => break,
+                        }
                         if matches!(self.toks.get(j).map(|t| &t.token), Some(Token::Comma)) {
                             j += 1;
                         } else {
@@ -528,6 +611,11 @@ impl<'s> Walker<'s> {
                     } else {
                         self.open_scope(off);
                     }
+                }
+                // `{x, y} := v` / `[a, b] := t` declare
+                Token::OpenBrace | Token::OpenBracket if self.short_declare_pattern_at(i) => {
+                    i = self.pattern(i, SymbolKind::Local);
+                    continue;
                 }
                 Token::OpenBrace => self.brace_depth += 1,
                 Token::CloseBrace => self.brace_depth -= 1,
@@ -579,6 +667,24 @@ impl<'s> Walker<'s> {
                             });
                         }
                         i += 1;
+                        continue;
+                    }
+                    // `a, b := …` declares locals
+                    let mut j = i;
+                    while self.toks.get(j + 1).is_some_and(|t| t.token == Token::Comma)
+                        && self.toks.get(j + 2).is_some_and(|t| is_ident(&t.token))
+                    {
+                        j += 2;
+                    }
+                    if matches!(
+                        self.toks.get(j + 1).map(|t| &t.token),
+                        Some(Token::Op(Operator::ColonEquals))
+                    ) && !(i > 0 && self.toks[i - 1].token == Token::Comma)
+                    {
+                        for k in (i..=j).step_by(2) {
+                            self.define(k, SymbolKind::Local);
+                        }
+                        i = j + 1;
                         continue;
                     }
                     // first assignment to an undeclared name at statement start = global definition

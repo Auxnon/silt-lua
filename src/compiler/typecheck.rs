@@ -886,6 +886,11 @@ impl Compiler {
     /// The compiler asked the call it just emitted for `count` results (`local
     /// a, b = f()`, `a, b = f()`, `for k, v in f()`): widen its one pushed type
     /// to that many, each from the call's declared results.
+    /// The type of the value on top of the stack (the one just compiled).
+    pub(crate) fn tc_top(&self) -> Type {
+        self.tc.stack.last().cloned().unwrap_or(Type::Any)
+    }
+
     pub(crate) fn tc_spread_last_call(&mut self, count: usize) {
         let start = self.tc.starts.last().copied();
         self.tc.stack.pop();

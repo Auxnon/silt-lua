@@ -530,3 +530,28 @@ fn long_string_tokens_cover_their_brackets() {
     assert_eq!(text("local s = [==[ab]==]"), ["[==[ab]==]"]);
     assert_eq!(text("local s = [[ab\ncd]]"), ["[[ab", "cd]]"]);
 }
+
+#[test]
+fn destructured_names_are_definitions() {
+    let src = "\
+local {x, y = py} = {x = 1, y = 2}
+print(x, py)
+for _, [a, b] in ipairs({}) do print(a, b) end
+local function f({k}) return k end
+local function g() {m} := {m = 1} n, o := 1, 2 return m + n + o end
+";
+    // `x` and the renamed `py`
+    let d = definition(src, pos(1, 6)).expect("definition of x");
+    assert_eq!((d.start.line, d.start.character), (0, 7));
+    let d = definition(src, pos(1, 9)).expect("definition of py");
+    assert_eq!((d.start.line, d.start.character), (0, 14));
+    // a loop pattern, a parameter pattern, and `:=`
+    let d = definition(src, pos(2, 40)).expect("definition of b");
+    assert_eq!((d.start.line, d.start.character), (2, 11));
+    let d = definition(src, pos(3, 29)).expect("definition of k");
+    assert_eq!((d.start.line, d.start.character), (3, 18));
+    let d = definition(src, pos(4, 54)).expect("definition of m");
+    assert_eq!((d.start.line, d.start.character), (4, 20));
+    let d = definition(src, pos(4, 62)).expect("definition of o");
+    assert_eq!((d.start.line, d.start.character), (4, 37));
+}

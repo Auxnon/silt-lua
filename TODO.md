@@ -33,3 +33,33 @@ Found while fixing `return a, f()` / `{f()}` (now spread as in Lua):
   the call path and needs the benchmark A/B.
 - **A generic `for` only takes native iterators** (`pairs`, `ipairs`, ...): a Lua
   closure as the iterator is "not yet supported".
+- **`string.byte(s, i, j)` returns only the first byte**; Lua returns one per
+  position.
+
+## Natives returning several values allocate
+
+A native returning more than one value (`vec:unpack()`, `table.unpack`, a tuple
+`ToLuaMulti`) hands back `NativeReturn::Multi(Vec)`, one allocation per call.
+An inline variant (`Numbers(u8, [f32; 4])`, or `[Value; 4]`) was tried for
+`unpack`: any third variant, even one that doesn't grow the enum, cost 3-5% of
+instructions on every benchmark through the dispatch loop's code generation.
+A push-based return (the native writes onto the VM stack) avoids the enum. In
+practice the allocation is a small part: `local x, y, z = v:unpack()` measured
+about 840 instructions per loop pass against about 700 for `v.x, v.y, v.z`.
+
+## Vector field reads are slow
+
+`v.x` costs about 230 instructions: `vector_field` matches the key as a string on
+every read. Resolving `.x/.y/.z/.w` to an index at compile time (or a dedicated
+opcode) would cut it to a handful, and helps destructuring, which compiles to
+field reads.
+
+## Destructuring follow-ups
+
+- **Nested patterns** (`local {pos = {x, y}} = e`) are an error for now.
+- **Defaults** (`local {x = px or 0}`-style) aren't supported.
+- **Arrow parameter types are dropped**: `(a: number, b: string) -> …` parses the
+  types but only the first is recorded, and none in a pattern parameter list
+  (named `function` parameters are fine).
+- **The LSP doesn't know arrow parameters**, plain or pattern: `(a) -> a` shows
+  `a` as an unknown global.
