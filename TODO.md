@@ -47,12 +47,12 @@ A push-based return (the native writes onto the VM stack) avoids the enum. In
 practice the allocation is a small part: `local x, y, z = v:unpack()` measured
 about 840 instructions per loop pass against about 700 for `v.x, v.y, v.z`.
 
-## Vector field reads are slow
+## Field reads
 
-`v.x` costs about 230 instructions: `vector_field` matches the key as a string on
-every read. Resolving `.x/.y/.z/.w` to an index at compile time (or a dedicated
-opcode) would cut it to a handful, and helps destructuring, which compiles to
-field reads.
+`v.x` costs about 74 instructions over a local read (a table field 175): one
+`TABLE_GET_BY_CONSTANT`, then the component matched by its byte. Going further
+would mean resolving the component at compile time (needs the receiver's type)
+or caching a table field's slot per instruction.
 
 ## Destructuring follow-ups
 
@@ -61,8 +61,6 @@ field reads.
 - **Arrow parameter types are dropped**: `(a: number, b: string) -> …` parses the
   types but only the first is recorded, and none in a pattern parameter list
   (named `function` parameters are fine).
-- **The LSP doesn't know arrow parameters**, plain or pattern: `(a) -> a` shows
-  `a` as an unknown global.
 
 ## Dispatch-loop layout
 

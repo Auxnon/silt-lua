@@ -382,7 +382,15 @@ fn primary_type(
                 callee = Some(j + 1);
                 // a method keeps the receiver's type to resolve a generic `vec` return
                 if !matches!(an.tokens[j].token, Token::Colon) {
-                    ty = None;
+                    // `v.x` on a vector is a number
+                    let component = match &an.tokens[j + 1].token {
+                        Token::Identifier(f) => ty
+                            .as_deref()
+                            .and_then(vector_fields)
+                            .is_some_and(|fs| fs.contains(&f.as_str())),
+                        _ => false,
+                    };
+                    ty = component.then(|| "number".into());
                 }
                 j += 2;
             }
@@ -772,6 +780,16 @@ pub const BUILTINS: &[Builtin] = &[
 ];
 #[cfg(not(feature = "vector"))]
 pub const BUILTINS: &[Builtin] = &[];
+
+/// The component fields of a vector type (`vec2`, `vec3`, `vec4`).
+fn vector_fields(ty: &str) -> Option<&'static [&'static str]> {
+    match ty.trim_end_matches('?') {
+        "vec2" => Some(&["x", "y"]),
+        "vec3" => Some(&["x", "y", "z"]),
+        "vec4" => Some(&["x", "y", "z", "w"]),
+        _ => None,
+    }
+}
 
 fn builtin(name: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.name == name)
@@ -1183,6 +1201,22 @@ pub fn completion_in(source: &str, uri: &str, pos: Position, lib: &Library) -> V
                 push(&mut out, m, CompletionKind::Function, Some(format!("vec:{}({}): {}", m, b.params, b.returns)));
             }
         }
+        // a vector's components
+        if lead.ends_with('.') {
+            let at = recv_start;
+            let sym = an
+                .visible_at(at)
+                .into_iter()
+                .filter(|s| s.name == recv)
+                .max_by_key(|s| s.offset)
+                .and_then(|s| an.symbols.iter().position(|t| std::ptr::eq(t, s)));
+            let ty = sym.and_then(|s| with_inferred_type(&an, s, uri, lib).ty);
+            if let Some(fields) = ty.as_deref().and_then(vector_fields) {
+                for f in fields {
+                    push(&mut out, f, CompletionKind::Field, Some("number".into()));
+                }
+            }
+        }
         // a receiver typed with a table shape (directly or via an alias): its fields
         if let Some(sym) = an.symbols.iter().rev().find(|s| s.name == recv) {
             if let Some(ty) = &sym.ty {
@@ -1195,8 +1229,10 @@ pub fn completion_in(source: &str, uri: &str, pos: Position, lib: &Library) -> V
         return out;
     }
 
-    // `local x: ` / `(a: ` — a type position
-    let type_position = annotation_colon || lead.ends_with("->") || lead.ends_with('|');
+    // `local x: ` / `(a: ` — a type position; `(a) -> ` starts an arrow
+    // function's body, the `->` of `(T) -> R` a type
+    let type_arrow = lead.ends_with("->") && !an.arrows.contains(&(lead.len() - 2));
+    let type_position = annotation_colon || type_arrow || lead.ends_with('|');
     if type_position {
         for t in TYPE_NAMES {
             push(&mut out, t, CompletionKind::Type, None);
