@@ -555,3 +555,79 @@ local function g() {m} := {m = 1} n, o := 1, 2 return m + n + o end
     let d = definition(src, pos(4, 62)).expect("definition of o");
     assert_eq!((d.start.line, d.start.character), (4, 37));
 }
+
+/// Line and column of the `n`th (0-based) occurrence of `needle` in `src`.
+fn find(src: &str, needle: &str, n: usize) -> Position {
+    let i = src.match_indices(needle).nth(n).expect(needle).0;
+    let line = src[..i].matches('\n').count() as u32;
+    let col = i - src[..i].rfind('\n').map(|p| p + 1).unwrap_or(0);
+    pos(line, col as u32)
+}
+
+#[test]
+fn arrow_parameters_are_definitions() {
+    let src = "\
+local add = (a, b: number) -> a + b
+local inc = x -> x + 1
+local len = ({x, y}) -> x * y
+local big = (n) -> do
+    local m = n * 2
+    return m
+end
+print(a, x, n)
+";
+    // the body uses resolve to the parameters
+    assert_eq!(definition(src, find(src, "a + b", 0)), Some(definition(src, find(src, "a,", 0)).unwrap()));
+    let d = definition(src, find(src, "a + b", 0)).unwrap();
+    assert_eq!((d.start.line, d.start.character), (0, 13));
+    let d = definition(src, find(src, "x + 1", 0)).unwrap();
+    assert_eq!((d.start.line, d.start.character), (1, 12));
+    let d = definition(src, find(src, "y\n", 0)).unwrap();
+    assert_eq!((d.start.line, d.start.character), (2, 17));
+    let d = definition(src, find(src, "n * 2", 0)).unwrap();
+    assert_eq!((d.start.line, d.start.character), (3, 13));
+    assert_eq!(hover(src, find(src, "x + 1", 0)).as_deref(), Some("```lua\n(parameter) x\n```"));
+    assert!(hover(src, find(src, "b\n", 0)).unwrap().contains("b: number"));
+    // the parameters end with the body
+    for name in ["a, x", "x, n", "n)\n"] {
+        assert_eq!(definition(src, find(src, name, 0)), None, "{name} outside its arrow");
+    }
+    // completion in the body offers the parameters, not type names
+    let labels: Vec<String> = completion(src, find(src, "a + b", 0)).into_iter().map(|c| c.label).collect();
+    assert!(labels.contains(&"a".into()) && labels.contains(&"b".into()), "{labels:?}");
+    assert!(!labels.contains(&"number".into()), "{labels:?}");
+    // a function type's `->` is still a type position
+    let labels: Vec<String> = completion("local f: (number) -> ", pos(0, 21)).into_iter().map(|c| c.label).collect();
+    assert!(labels.contains(&"number".into()), "{labels:?}");
+}
+
+#[test]
+fn arrow_bodies_end_at_commas_and_closers() {
+    // `f(x -> x * 2, x)`: the second `x` is not the parameter
+    let src = "local x = 1\nprint(map(t, x -> x * 2, x), x)\n";
+    let d = definition(src, find(src, "x),", 0)).unwrap();
+    assert_eq!(d.start.line, 0);
+    let d = definition(src, find(src, "x * 2", 0)).unwrap();
+    assert_eq!((d.start.line, d.start.character), (1, 13));
+    // curried arrows see the outer parameter
+    let src = "local add = a -> b -> a + b";
+    let d = definition(src, find(src, "a + b", 0)).unwrap();
+    assert_eq!(d.start.character, 12);
+}
+
+#[cfg(feature = "vector")]
+#[test]
+fn vector_fields_complete_and_type() {
+    let src = "local v = vec3(1, 2, 3)\nlocal a = v.";
+    let labels: Vec<String> = completion(src, pos(1, 12)).into_iter().map(|c| c.label).collect();
+    assert_eq!(labels, ["x", "y", "z"]);
+    let src = "local function f(p: vec4) return p. end";
+    let labels: Vec<String> = completion(src, pos(0, 36)).into_iter().map(|c| c.label).collect();
+    assert_eq!(labels, ["x", "y", "z", "w"]);
+    // not on other values
+    let src = "local t = {}\nlocal a = t.";
+    assert!(completion(src, pos(1, 12)).iter().all(|c| c.label != "z"));
+    // a component reads as a number
+    let src = "local v = vec2(1, 2)\nlocal a = v.y\nreturn a";
+    assert!(hover(src, pos(2, 7)).unwrap().contains("a: number"), "{:?}", hover(src, pos(2, 7)));
+}

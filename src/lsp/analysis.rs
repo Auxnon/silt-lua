@@ -102,6 +102,9 @@ pub struct Analysis {
     pub tokens: Vec<Tok>,
     /// receiver name → member names seen as `recv.x` / `recv:x`.
     pub fields: BTreeMap<String, BTreeSet<String>>,
+    /// Byte offsets of the `->` tokens that start an arrow function's body (as
+    /// opposed to the `->` of a function type).
+    pub arrows: Vec<usize>,
 }
 
 pub(super) fn to_range(t: &TokenTriple) -> Range {
@@ -180,6 +183,125 @@ fn skip_type(toks: &[Tok], mut i: usize) -> usize {
     i
 }
 
+/// Index just past the block whose opener (`do`, `if`, `function`, `repeat`) is
+/// at `i`: past its matching `end` (or `until`).
+fn block_end(toks: &[Tok], mut i: usize) -> usize {
+    let mut depth = 0i32;
+    while let Some(t) = toks.get(i) {
+        match t.token {
+            Token::Do | Token::If | Token::Function | Token::Repeat => depth += 1,
+            Token::End | Token::Until => {
+                depth -= 1;
+                if depth <= 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Index just past an arrow function's body starting at `i` (after the `->`):
+/// a `do … end` block, or an expression, which a comma, an unmatched closing
+/// bracket, a statement keyword or a new line starting another statement ends.
+fn arrow_body_end(toks: &[Tok], mut i: usize) -> usize {
+    if matches!(toks.get(i).map(|t| &t.token), Some(Token::Do)) {
+        return block_end(toks, i);
+    }
+    let ends_value = |t: &Token| {
+        matches!(
+            t,
+            Token::Identifier(_)
+                | Token::Number(_)
+                | Token::Integer(_)
+                | Token::StringLiteral(_)
+                | Token::True
+                | Token::False
+                | Token::Nil
+                | Token::VarArg
+                | Token::End
+                | Token::CloseParen
+                | Token::CloseBracket
+                | Token::CloseBrace
+        )
+    };
+    let starts_value = |t: &Token| {
+        matches!(
+            t,
+            Token::Identifier(_)
+                | Token::Number(_)
+                | Token::Integer(_)
+                | Token::StringLiteral(_)
+                | Token::True
+                | Token::False
+                | Token::Nil
+        )
+    };
+    let start = i;
+    let mut depth = 0i32;
+    while let Some(t) = toks.get(i) {
+        match t.token {
+            Token::OpenParen | Token::OpenBracket | Token::OpenBrace => depth += 1,
+            Token::CloseParen | Token::CloseBracket | Token::CloseBrace => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            Token::Comma | Token::SemiColon if depth == 0 => return i,
+            Token::Do | Token::If | Token::Function | Token::Repeat => {
+                i = block_end(toks, i);
+                continue;
+            }
+            Token::Local
+            | Token::Global
+            | Token::Return
+            | Token::End
+            | Token::Until
+            | Token::Else
+            | Token::ElseIf
+            | Token::Then
+            | Token::For
+            | Token::While
+            | Token::Break
+            | Token::Goto
+            | Token::EOF => return i,
+            _ if depth == 0
+                && i > start
+                && t.range.start.line > toks[i - 1].range.end.line
+                && ends_value(&toks[i - 1].token)
+                && starts_value(&t.token) =>
+            {
+                return i
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The `)` matching the `(` at `i`, when an arrow `->` follows it.
+fn arrow_params_close(toks: &[Tok], i: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (j, t) in toks.iter().enumerate().skip(i) {
+        match t.token {
+            Token::OpenParen => depth += 1,
+            Token::CloseParen => {
+                depth -= 1;
+                if depth == 0 {
+                    return matches!(toks.get(j + 1).map(|t| &t.token), Some(Token::ArrowFunction))
+                        .then_some(j);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn text_between(source: &str, toks: &[Tok], from: usize, to: usize) -> String {
     if from >= to || from >= toks.len() {
         return String::new();
@@ -201,6 +323,8 @@ struct Walker<'s> {
     pending_doc: Vec<(u32, String)>,
     /// `{ … }` nesting: an `ident =` inside a constructor is a field key, not an assignment.
     brace_depth: i32,
+    /// Token indices where an open arrow function's scope ends, innermost last.
+    arrow_ends: Vec<usize>,
 }
 
 impl<'s> Walker<'s> {
@@ -418,6 +542,15 @@ impl<'s> Walker<'s> {
         }
     }
 
+    /// An arrow function's `->` is at `arrow`, its parameters already defined in
+    /// a scope opened at `(` (or the bare parameter): close that scope at the
+    /// body's end.
+    fn arrow_body(&mut self, arrow: usize) {
+        self.an.arrows.push(self.toks[arrow].offset);
+        let end = arrow_body_end(&self.toks, arrow + 1);
+        self.arrow_ends.push(end);
+    }
+
     fn walk(mut self) -> Analysis {
         let n = self.toks.len();
         let mut i = 0;
@@ -425,7 +558,40 @@ impl<'s> Walker<'s> {
         while i < n {
             let tok = self.toks[i].token.clone();
             let off = self.toks[i].offset;
+            while self.arrow_ends.last().is_some_and(|&e| e <= i) {
+                self.arrow_ends.pop();
+                self.close_scope(off);
+            }
+            let after_member = i > 0 && matches!(self.toks[i - 1].token, Token::Dot | Token::Colon);
             match tok {
+                // `x -> …`: one bare parameter
+                Token::Identifier(_)
+                    if !after_member
+                        && matches!(
+                            self.toks.get(i + 1).map(|t| &t.token),
+                            Some(Token::ArrowFunction)
+                        ) =>
+                {
+                    self.open_scope(off);
+                    self.define(i, SymbolKind::Parameter);
+                    self.arrow_body(i + 1);
+                    i += 2;
+                    continue;
+                }
+                // `(a, {x, y}, b: T) -> …`
+                Token::OpenParen if arrow_params_close(&self.toks, i).is_some() => {
+                    self.open_scope(off);
+                    let (next, _) = self.params(i);
+                    if matches!(self.toks.get(next).map(|t| &t.token), Some(Token::ArrowFunction)) {
+                        self.arrow_body(next);
+                        i = next + 1;
+                    } else {
+                        // not a parameter list after all: no body to scope
+                        self.close_scope(off);
+                        i += 1;
+                    }
+                    continue;
+                }
                 Token::Comment => {
                     let t = &self.toks[i];
                     let raw = self.source.get(t.offset..t.offset + t.len).unwrap_or("");
@@ -769,6 +935,7 @@ pub fn analyze(source: &str) -> Analysis {
         for_pending: false,
         pending_doc: vec![],
         brace_depth: 0,
+        arrow_ends: vec![],
     };
     w.walk()
 }

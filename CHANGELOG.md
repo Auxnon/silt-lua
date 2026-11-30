@@ -30,6 +30,14 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 - The `silt` CLI runs several files in order in one VM (`silt a.lua b.lua`), exiting 1 on an error.
 - Per-file hot-swap, `call_site`, `string.gmatch`, float keys, long strings.
 - `VM::call_global`, the `snippet` type, Luau-style unions and annotated globals, LSP library files.
+- LSP: arrow function parameters (plain and patterns) are scoped definitions, with
+  hover, go-to-definition and completion; `v.` on a vector completes its components,
+  and `v.x` infers as a number.
+
+### Changed
+
+- Field reads with a `.name` key (`t.x`, `v.x`) run as one instruction, and vector
+  components are found without string compares: field-heavy loops run 15-30% faster.
 
 ### Fixed
 
