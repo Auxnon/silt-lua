@@ -447,6 +447,9 @@ pub struct Compiler {
     not_an_expression: bool,
     /// The next prefix parsed opens an expression statement (see `named_variable`).
     at_statement_start: bool,
+    /// Code length just after the CONSTANT of a `.name` key, which a one-key
+    /// read merges with (see `emit_chain_read`).
+    dot_key_end: Option<usize>,
     /// Locals a `local` statement has reserved but not yet named (index into
     /// `locals`, name): a local is in scope only after its statement, so the
     /// right-hand side of `local x = x` still sees the outer `x`.
@@ -535,6 +538,7 @@ impl Compiler {
             local_declare_mode: false,
             not_an_expression: false,
             at_statement_start: false,
+            dot_key_end: None,
             pending_locals: vec![],
             grouped: false,
             global_declare_mode: false,
@@ -678,6 +682,8 @@ impl Compiler {
 
     fn write_code(&mut self, f: FnRef, byte: OpCode, location: TokenCell) -> usize {
         self.grouped = false;
+        // set again by `single_table_index` right after its key's CONSTANT
+        self.dot_key_end = None;
         #[cfg(feature = "typing")]
         self.tc_effect(f, &byte, location);
         let span = self.span_for(location);
@@ -4067,11 +4073,11 @@ fn assign_or_get<'c>(
                 Token::Colon => {
                     // method call on a chained receiver, e.g. `a.b:m()`. Resolve
                     // the chain to leave the receiver on the stack, then METHOD_GET.
-                    this.emit_at(f, OpCode::TABLE_GET { depth: count });
+                    emit_chain_read(this, f, count);
                     emit_method_get(this, mc, f, it)?;
                 }
                 _ => {
-                    this.emit_at(f, OpCode::TABLE_GET { depth: count });
+                    emit_chain_read(this, f, count);
                     // add!(this);
                 }
             }
@@ -4554,6 +4560,7 @@ fn single_table_index<'c>(
     devout!("table_indexer: {} p:{}", field, this.peek(it)?);
     if let Token::Identifier(ident) = field {
         this.emit_identifer_constant_at(mc, f, ident);
+        this.dot_key_end = Some(f.chunk.code.len());
     } else {
         return Err(this.error_at(SiltError::ExpectedFieldIdentifier));
     }
@@ -4608,6 +4615,22 @@ fn method_infix<'c>(
     Ok(())
 }
 
+/// Read the end of a chain whose `count` keys are on the stack. A single `.name`
+/// key merges with the read into one `TABLE_GET_BY_CONSTANT`: its CONSTANT was
+/// the last instruction, and no jump can land between the two.
+fn emit_chain_read(this: &mut Compiler, f: FnRef, count: u8) {
+    if count == 1 && this.dot_key_end == Some(f.chunk.code.len()) {
+        if let OpCode::CONSTANT { constant } = *f.chunk.read_last_code() {
+            f.chunk.drop_last();
+            #[cfg(feature = "typing")]
+            this.tc_undo_push();
+            this.emit_at(f, OpCode::TABLE_GET_BY_CONSTANT { constant });
+            return;
+        }
+    }
+    this.emit_at(f, OpCode::TABLE_GET { depth: count });
+}
+
 /// Pratt infix for `.field` — field access on ANY preceding expression (a grouped
 /// expression, a call result, etc.), not just a bare variable (those are handled
 /// eagerly inside `named_variable`). The receiver is already on the stack and the `.`
@@ -4624,11 +4647,11 @@ fn dot_infix<'c>(
     devnote!(this it "dot_infix");
     let (res, loc) = this.pop(it);
     this.current_location = loc;
-    match res? {
-        Token::Identifier(ident) => this.emit_identifer_constant_at(mc, f, ident),
+    let constant = match res? {
+        Token::Identifier(ident) => this.identifer_constant(mc, f, ident),
         _ => return Err(this.error_at(SiltError::ExpectedFieldIdentifier)),
-    }
-    this.emit_at(f, OpCode::TABLE_GET { depth: 1 });
+    };
+    this.emit_at(f, OpCode::TABLE_GET_BY_CONSTANT { constant });
     Ok(())
 }
 

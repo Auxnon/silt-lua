@@ -187,27 +187,36 @@ fn is_vector(v: &Value<'_>) -> bool {
 }
 
 /// A vector's `.x/.y/.z/.w` as a number. Only called on vectors (`is_vector`).
+/// Every component name is one byte, so the key is checked by length and byte
+/// rather than matched against each name as a string.
 fn vector_field<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, SiltError> {
-    let name = field_key(key);
     #[cfg(feature = "vector")]
-    {
-        let c = match (v, &*name) {
-            (Value::Vec2(v), "x") => Some(v.0.x),
-            (Value::Vec2(v), "y") => Some(v.0.y),
-            (Value::Vec3(v), "x") => Some(v.0.x),
-            (Value::Vec3(v), "y") => Some(v.0.y),
-            (Value::Vec3(v), "z") => Some(v.0.z),
-            (Value::Vec4(v), "x") => Some(v.0.x),
-            (Value::Vec4(v), "y") => Some(v.0.y),
-            (Value::Vec4(v), "z") => Some(v.0.z),
-            (Value::Vec4(v), "w") => Some(v.0.w),
-            _ => None,
-        };
-        if let Some(c) = c {
-            return Ok(Value::Number(c as f64));
+    if let Value::String(s) = key {
+        if let &[b] = s.as_str().as_bytes() {
+            let c = match (v, b) {
+                (Value::Vec2(v), b'x') => Some(v.0.x),
+                (Value::Vec2(v), b'y') => Some(v.0.y),
+                (Value::Vec3(v), b'x') => Some(v.0.x),
+                (Value::Vec3(v), b'y') => Some(v.0.y),
+                (Value::Vec3(v), b'z') => Some(v.0.z),
+                (Value::Vec4(v), b'x') => Some(v.0.x),
+                (Value::Vec4(v), b'y') => Some(v.0.y),
+                (Value::Vec4(v), b'z') => Some(v.0.z),
+                (Value::Vec4(v), b'w') => Some(v.0.w),
+                _ => None,
+            };
+            if let Some(c) = c {
+                return Ok(Value::Number(c as f64));
+            }
         }
     }
-    Err(SiltError::Custom(format!("'{}' is not a field of {}", name, v.type_name())))
+    Err(not_a_vector_field(v, key))
+}
+
+#[cold]
+#[inline(never)]
+fn not_a_vector_field(v: &Value<'_>, key: &Value<'_>) -> SiltError {
+    SiltError::Custom(format!("'{}' is not a field of {}", field_key(key), v.type_name()))
 }
 
 /// Vectors are values: `t.n.x = 9` can't change the vector `t.n` holds in place.
@@ -1612,6 +1621,14 @@ impl<'gc> VM<'gc> {
     #[inline]
     fn ensure_stack(&mut self) {
         self.ensure_stack_for(0);
+    }
+
+    /// `recv.name` on anything but a table or vector, out of the dispatch loop:
+    /// userdata (not rare, so not `#[cold]`), and the errors.
+    #[inline(never)]
+    fn get_field_slow(&mut self, ep: &mut Ephemeral<'_, 'gc>, key: Value<'gc>) -> Result<(), SiltError> {
+        self.push(key);
+        self.operate_table(ep, 1, None)
     }
 
     /// Room for `n` more values than the usual headroom: a native's results or a
@@ -3431,14 +3448,25 @@ impl<'gc> VM<'gc> {
                     todo!("TABLE_GET_FROM")
                 }
 
+                // `recv.name`: the receiver on top becomes its field. One
+                // dispatch where CONSTANT + TABLE_GET took two.
                 OpCode::TABLE_GET_BY_CONSTANT { constant } => {
-                    let key = Self::get_chunk(&frame).get_constant(*constant);
-                    let table = self.peek_mut();
-                    if let Value::Table(t) = table {
-                        let v: Value = Self::meta_index_get(*t, &key);
-                        self.push(v);
-                    } else {
-                        break Err(SiltError::VmNonTableOperations(table.to_error()));
+                    let key = *Self::get_chunk(&frame).get_constant(*constant);
+                    match *self.peek() {
+                        Value::Table(t) => *self.peek_mut() = Self::meta_index_get(t, &key),
+                        #[cfg(feature = "vector")]
+                        v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_)) => {
+                            match vector_field(&v, &key) {
+                                Ok(c) => *self.peek_mut() = c,
+                                Err(e) => break Err(e),
+                            }
+                        }
+                        // userdata, and the errors: the general path
+                        _ => {
+                            if let Err(e) = self.get_field_slow(ep, key) {
+                                break Err(e);
+                            }
+                        }
                     }
                 }
             }

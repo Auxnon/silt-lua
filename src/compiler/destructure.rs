@@ -3,9 +3,10 @@
 //! (existing variables), as `for` loop variables, and as parameters.
 //!
 //! A pattern compiles to the field reads it stands for: the value goes in a
-//! hidden local slot, then each name is `slot.key` (`GET_LOCAL`, `CONSTANT`,
-//! `TABLE_GET`), exactly as if written out by hand. No new opcodes, and the type
-//! checker sees ordinary field reads.
+//! hidden local slot, then each name is `slot.key` (`GET_LOCAL` then
+//! `TABLE_GET_BY_CONSTANT`, or `CONSTANT` + `TABLE_GET` by index), exactly as
+//! if written out by hand. No new opcodes, and the type checker sees ordinary
+//! field reads.
 
 use super::*;
 
@@ -210,10 +211,15 @@ fn slot_of(this: &Compiler, i: usize) -> u8 {
 fn emit_read<'c>(this: &mut Compiler, mc: &Mutation<'c>, f: FnRef<'_, 'c>, src: u8, key: &Key) {
     this.emit_at(f, OpCode::GET_LOCAL { index: src });
     match key {
-        Key::Field(name) => this.emit_identifer_constant_at(mc, f, name.clone()),
-        Key::Index(i) => this.constant_at(f, Value::Integer(*i)),
+        Key::Field(name) => {
+            let constant = this.identifer_constant(mc, f, name.clone());
+            this.emit_at(f, OpCode::TABLE_GET_BY_CONSTANT { constant });
+        }
+        Key::Index(i) => {
+            this.constant_at(f, Value::Integer(*i));
+            this.emit_at(f, OpCode::TABLE_GET { depth: 1 });
+        }
     }
-    this.emit_at(f, OpCode::TABLE_GET { depth: 1 });
 }
 
 /// With the value to take apart just pushed (and not yet a local), declare the
