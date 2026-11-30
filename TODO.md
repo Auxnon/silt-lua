@@ -63,3 +63,11 @@ field reads.
   (named `function` parameters are fine).
 - **The LSP doesn't know arrow parameters**, plain or pattern: `(a) -> a` shows
   `a` as an unknown global.
+
+## Dispatch-loop layout
+
+Adding an opcode arm can move unrelated benchmarks by about 2% in instruction
+count: with `TABLE_GET_BY_CONSTANT` live, some handlers loop back through an
+extra bounds check on `ip` before the jump table (`fib`, `while_loop` +1.9%
+instructions). Timed it is noise (fib -1.8%, while_loop +0.0%), so it was
+accepted for the 15-30% gain on field reads.
