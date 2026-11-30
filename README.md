@@ -74,7 +74,20 @@ Keep in mind these may be polarizing and an LSP will flag them as an error
 
 - `"bang"` Bang usage ! for not or not equal (~=) can be used if you're hard pressed to not use them like I am. They do not replace not or ~=, only act as builtin aliases
 - `"under-number"` Numbers can include underscores which are ignored characters used for readability, borrowed right from rust
-- `"short-declare"` Stolen right from Go you can now declare a local variable with `:=` such as `a := 2`
+- `"short-declare"` Stolen right from Go you can now declare a local variable with `:=` such as `a := 2`, or several: `a, b := f()`. It means exactly `local a, b = f()`, and only starts a statement.
+- Destructuring (always on): take a value apart into locals. `{…}` takes fields by name and `[…]` takes `t[1]`, `t[2]`, …; renaming mirrors the table constructor (`{key = name}`), and each name can carry a type:
+  ```lua
+  local {floor, sqrt} = math              -- local floor, sqrt = math.floor, math.sqrt
+  local {x, y, z} = position              -- tables, vectors, userdata with fields
+  local {hp = health, name: string} = enemy
+  local [first, second] = pair
+  {x, y} := v                             -- with short-declare
+  {x, y} = v                              -- assigns existing variables
+  for _, {x, y} in ipairs(points) do … end
+  local function len({x, y}) return sqrt(x * x + y * y) end
+  local area = ({w, h}) -> w * h
+  ```
+  A pattern compiles to the field reads it stands for (`local {x} = v` is `local x = v.x`), so it costs nothing extra. Patterns don't nest yet. A `[` that starts a new line and ends in `=` is a pattern, not an index into the line above.
 - <del>`"implicit-return"` Blocks and statements will implicitly return the last value on the stack unless ending in a `;`</del>
 - <del> Top of file flags like --!local force implicit declaration to assign to the current scope instead of at the global level. You can still always declare globals anywhere via the keyword "global", python style </del>
 - `"arrow"` Arrow functions: `x -> x + 1` (single param, bare), `(a, b) -> a + b` (multiple params, parenthesized). The body is a single expression, or a `do … end` block for multiple statements; either way the body is **always implicitly returned** (regardless of the `implicit-return` flag). They are first-class expressions — assign them, pass them as arguments, curry them (`x -> y -> x + y`), or call inline (`((x) -> x*x)(9)`). A comma ends an arrow body, so `f(x -> x*2, 5)` passes the arrow and `5` as two arguments.

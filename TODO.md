@@ -53,3 +53,13 @@ about 840 instructions per loop pass against about 700 for `v.x, v.y, v.z`.
 every read. Resolving `.x/.y/.z/.w` to an index at compile time (or a dedicated
 opcode) would cut it to a handful, and helps destructuring, which compiles to
 field reads.
+
+## Destructuring follow-ups
+
+- **Nested patterns** (`local {pos = {x, y}} = e`) are an error for now.
+- **Defaults** (`local {x = px or 0}`-style) aren't supported.
+- **Arrow parameter types are dropped**: `(a: number, b: string) -> …` parses the
+  types but only the first is recorded, and none in a pattern parameter list
+  (named `function` parameters are fine).
+- **The LSP doesn't know arrow parameters**, plain or pattern: `(a) -> a` shows
+  `a` as an unknown global.

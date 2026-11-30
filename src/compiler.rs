@@ -343,6 +343,7 @@ struct LoopCtx {
 
 #[cfg(feature = "typing")]
 mod typecheck;
+mod destructure;
 
 pub(crate) struct UpLocal {
     /** location on the overall stack */
@@ -1680,6 +1681,10 @@ impl Compiler {
             if precedence > rule.precedence {
                 break;
             }
+            // `[a, b] = t` on the next line is a new statement, not an index
+            if destructure::bracket_pattern_ahead(self, it) {
+                break;
+            }
             self.store(it);
             (rule.infix)(self, mc, f, it, false)?;
         }
@@ -1722,6 +1727,8 @@ fn declaration_inner<'a, 'c: 'a>(
     f: FnRef<'a, 'c>,
     it: &mut Peekable<Lexer>,
 ) -> Catch {
+    let brace_pattern =
+        matches!(this.peek(it)?, Token::OpenBrace) && destructure::brace_starts_pattern(it);
     let t = this.peek(it)?;
     match t {
         // `--!strict` (and other `--!` flags): a directive, not a statement.
@@ -1739,6 +1746,11 @@ fn declaration_inner<'a, 'c: 'a>(
         Token::Function => {
             this.eat(it);
             define_function(this, mc, f, it, false, None)?;
+        }
+        // `[a, b] = t` / `{x, y} := v`: a pattern opens the statement
+        Token::OpenBracket => destructure::pattern_statement(this, mc, f, it)?,
+        Token::OpenBrace if brace_pattern => {
+            destructure::pattern_statement(this, mc, f, it)?
         }
         _ => statement(this, mc, f, it)?,
     }
@@ -1792,6 +1804,11 @@ fn declaration_keyword<'a, 'c: 'a>(
             }
             // the initializer went through expression_statement, but a declaration
             // is not an expression: a function ending in `local x = 1` returns nil
+            this.last_was_expression = false;
+        }
+        // `local {x, y} = v` / `local [a, b] = t`
+        Token::OpenBrace | Token::OpenBracket if local => {
+            destructure::local_pattern(this, mc, f, it)?;
             this.last_was_expression = false;
         }
         Token::Function => {
@@ -2305,9 +2322,10 @@ fn build_function<'c>(
         arity += 1;
     }
     expect_token!(this it OpenParen);
-    if let Token::Identifier(_) | Token::VarArg = this.peek(it)? {
+    let mut patterns = Vec::new();
+    if let Token::Identifier(_) | Token::VarArg | Token::OpenBrace | Token::OpenBracket = this.peek(it)? {
         arity += 1;
-        build_param(this, it)?;
+        patterns.extend(build_param(this, it)?);
 
         while let Token::Comma = this.peek(it)? {
             this.eat(it);
@@ -2316,7 +2334,7 @@ fn build_function<'c>(
                 // TODO we should use an arity value on the function object but let's make it only exist on compile time
                 return Err(this.error_at(SiltError::TooManyParameters));
             }
-            build_param(this, it)?;
+            patterns.extend(build_param(this, it)?);
         }
     }
     // Consume the `)` that closes the parameter list. Historically this was left
@@ -2367,6 +2385,11 @@ fn build_function<'c>(
     // to be emitted as a side effect of the phantom `)` statement described above;
     // emit it explicitly now that the `)` is consumed cleanly.
     this.emit_at(fr2, OpCode::POP);
+
+    // pattern parameters are taken apart before the body
+    for (src, p) in patterns {
+        destructure::declare_from(this, mc, fr2, src, p)?;
+    }
 
     // this.override_pop=true; // the function declare is inside our scope and it would trigger a pop
     block(this, mc, fr2, it)?;
@@ -2472,7 +2495,25 @@ fn build_function<'c>(
     Ok(())
 }
 
-fn build_param(this: &mut Compiler, it: &mut Peekable<Lexer>) -> Catch {
+/// One parameter. A pattern (`function f({x, y})`) takes the argument's slot
+/// and is returned, to be read at the top of the body.
+fn build_param(
+    this: &mut Compiler,
+    it: &mut Peekable<Lexer>,
+) -> Result<Option<(usize, destructure::Pattern)>, ErrorTuple> {
+    if matches!(this.peek(it)?, Token::OpenBrace | Token::OpenBracket) {
+        let p = destructure::parse_pattern(this, it)?;
+        let slot = destructure::add_pattern_slot(this)?;
+        // `{x, y}: Point` types the whole argument
+        #[cfg(feature = "typing")]
+        if matches!(this.peek(it)?, Token::Colon) {
+            let ty = parse_type_annotation(this, it)?;
+            if let Some(local) = this.locals.last_mut() {
+                local.ty = ty;
+            }
+        }
+        return Ok(Some((slot, p)));
+    }
     let (res, _) = this.pop(it);
     match res? {
         Token::Identifier(ident) => {
@@ -2503,7 +2544,7 @@ fn build_param(this: &mut Compiler, it: &mut Peekable<Lexer>) -> Catch {
             return Err(this.error_at(SiltError::ExpectedLocalIdentifier));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// set flags to track statement properties, used in statement() and  declaration_keyword()
@@ -2862,13 +2903,18 @@ fn for_statement<'c>(
 ) -> Catch {
     devnote!(this it "for_statement");
     this.eat(it);
+    // `for _, {x, y} in …` / `for [a, b] in …`
+    if matches!(this.peek(it)?, Token::OpenBrace | Token::OpenBracket) {
+        let p = destructure::parse_pattern(this, it)?;
+        return generic_for_statement(this, mc, f, it, Binder::Pattern(p));
+    }
     let pair = this.pop(it);
     let t = pair.0?;
     if let Token::Identifier(ident) = t {
         // Disambiguate numeric `for i = …` from generic `for k[,v…] in …`:
         // a numeric loop has `=` after the single name, generic has `,` or `in`.
         if matches!(this.peek(it)?, Token::Comma | Token::In) {
-            return generic_for_statement(this, mc, f, it, ident);
+            return generic_for_statement(this, mc, f, it, Binder::Name(ident));
         }
         // let offset = this.local_functional_offset[this.functional_depth - 1];
         // capture base BEFORE the hidden control slots so `break` unwinds them too
@@ -2942,12 +2988,19 @@ fn for_statement<'c>(
 /// `FOR_GENERIC` opcode drives it. Mirrors the numeric-for stack discipline: the
 /// 3 control values are hidden locals reclaimed after the loop, and each
 /// iteration pushes the loop variables which `end_scope` pops before the rewind.
+/// A generic `for` variable or arrow parameter: a name, or a pattern taking the
+/// value apart.
+enum Binder {
+    Name(String),
+    Pattern(destructure::Pattern),
+}
+
 fn generic_for_statement<'c>(
     this: &mut Compiler,
     mc: &Mutation<'c>,
     f: FnRef<'_, 'c>,
     it: &mut Peekable<Lexer>,
-    first: String,
+    first: Binder,
 ) -> Catch {
     devnote!(this it "generic_for_statement");
     // capture the break-unwind base before the hidden control slots
@@ -2956,9 +3009,13 @@ fn generic_for_statement<'c>(
     let mut names = vec![first];
     while matches!(this.peek(it)?, Token::Comma) {
         this.eat(it);
+        if matches!(this.peek(it)?, Token::OpenBrace | Token::OpenBracket) {
+            names.push(Binder::Pattern(destructure::parse_pattern(this, it)?));
+            continue;
+        }
         let (res, _) = this.pop(it);
         match res? {
-            Token::Identifier(n) => names.push(n),
+            Token::Identifier(n) => names.push(Binder::Name(n)),
             other => return Err(this.error_at(SiltError::InvalidTokenPlacement(other))),
         }
     }
@@ -2990,8 +3047,18 @@ fn generic_for_statement<'c>(
     let count = names.len() as u8;
     let for_start = this.emit_index(f, OpCode::FOR_GENERIC { count, exit: 0 });
     begin_scope(this);
+    let mut patterns = Vec::new();
     for n in names {
-        add_local(this, n)?;
+        match n {
+            Binder::Name(n) => {
+                add_local(this, n)?;
+            }
+            Binder::Pattern(p) => patterns.push((destructure::add_pattern_slot(this)?, p)),
+        }
+    }
+    // each pass takes its patterns apart before the body
+    for (src, p) in patterns {
+        destructure::declare_from(this, mc, f, src, p)?;
     }
     build_block_until_then_eat!(this, mc, f, it, End);
     end_scope(this, f, false); // pop the loop variables each iteration
@@ -3343,7 +3410,7 @@ fn build_arrow_function<'c>(
     mc: &Mutation<'c>,
     f: FnRef<'_, 'c>,
     it: &mut Peekable<Lexer>,
-    params: Vec<String>,
+    params: Vec<Binder>,
     start_line: usize,
 ) -> Catch {
     devnote!(this it "build_arrow_function");
@@ -3357,14 +3424,23 @@ fn build_arrow_function<'c>(
     begin_scope(this);
     begin_functional_scope(this);
     let arity = params.len() as u8;
+    let mut patterns = Vec::new();
     for p in params {
-        add_local(this, p)?;
+        match p {
+            Binder::Name(p) => {
+                add_local(this, p)?;
+            }
+            Binder::Pattern(p) => patterns.push((destructure::add_pattern_slot(this)?, p)),
+        }
     }
     fr2.arity = arity;
     // A normal function body opens with a POP of the (parser-absorbed) closing
     // `)` token, which the VM's call convention relies on for frame alignment.
     // An arrow has no `)` to absorb, so emit the equivalent leading POP here.
     this.emit_at(fr2, OpCode::POP);
+    for (src, p) in patterns {
+        destructure::declare_from(this, mc, fr2, src, p)?;
+    }
 
     if let Token::Do = this.peek(it)? {
         // multi-statement body: `do … end`, last expression implicitly returned
@@ -3428,7 +3504,7 @@ fn variable<'c>(
     if this.language_flags.arrow_functions && matches!(this.peek(it)?, Token::ArrowFunction) {
         if let Token::Identifier(name) = this.copy_store()? {
             let line = this.current_location.0;
-            return build_arrow_function(this, mc, f, it, vec![name], line);
+            return build_arrow_function(this, mc, f, it, vec![Binder::Name(name)], line);
         }
     }
     // let t = this.previous.clone();
@@ -3675,7 +3751,11 @@ fn named_variable<'c>(
     let mut names: Vec<String> = Vec::new();
     let ops = if let Token::Identifier(ident) = t {
         // devout!("assigning to identifier: {}", ident);
-        names.push(ident.clone());
+        // only `a :=` or `a, b :=` need the names (most statements are `a = …`
+        // or a read, and copying every name showed in compile times)
+        if at_start && matches!(this.peek(it)?, Token::Op(Operator::ColonEquals) | Token::Comma) {
+            names.push(ident.clone());
+        }
         if this.local_declare_mode {
             declare_pending_local(this, ident)?
         } else {
@@ -3716,7 +3796,9 @@ fn named_variable<'c>(
                 #[cfg(feature = "typing")]
                 let name = if let Token::Identifier(ident) = &t { ident.clone() } else { String::new() };
                 let ops = if let Token::Identifier(ident) = t {
-                    names.push(ident.clone());
+                    if at_start {
+                        names.push(ident.clone());
+                    }
                     if this.local_declare_mode {
                         declare_pending_local(this, ident)?
                     } else {
@@ -3833,6 +3915,11 @@ fn assign_or_get<'c>(
     it: &mut Peekable<Lexer>,
     can_assign: bool,
 ) -> Catch {
+    // `[a, b] = t` on the next line starts a new statement: just read
+    if destructure::bracket_pattern_ahead(this, it) {
+        this.drain_getters(f);
+        return Ok(());
+    }
     match this.peek(it)? {
         Token::Assign | Token::Op(Operator::ColonEquals) => {
             if can_assign {
@@ -4056,6 +4143,9 @@ fn grouping<'c>(
     // there; everything else is an ordinary grouping.
     #[cfg(feature = "arrow")]
     if this.language_flags.arrow_functions {
+        // `({x, y}) -> …` and `({1, 2})` look alike until the `->`
+        let pattern_params = matches!(this.peek(it)?, Token::OpenBrace | Token::OpenBracket)
+            && destructure::paren_is_arrow_params(it);
         match this.peek(it)? {
             // `()` is only valid as a zero-parameter arrow `() -> body`
             Token::CloseParen => {
@@ -4063,6 +4153,33 @@ fn grouping<'c>(
                 return build_arrow_function(this, mc, f, it, vec![], start.0);
             }
             Token::Identifier(_) => return grouping_or_arrow(this, mc, f, it, start),
+            Token::OpenBrace | Token::OpenBracket if pattern_params => {
+                let mut params = Vec::new();
+                loop {
+                    if matches!(this.peek(it)?, Token::OpenBrace | Token::OpenBracket) {
+                        params.push(Binder::Pattern(destructure::parse_pattern(this, it)?));
+                    } else {
+                        match this.pop(it).0? {
+                            Token::Identifier(n) => params.push(Binder::Name(n)),
+                            other => {
+                                return Err(this.error_at(SiltError::InvalidTokenPlacement(other)))
+                            }
+                        }
+                    }
+                    // parameter types are parsed and dropped, as for named arrow params
+                    #[cfg(feature = "typing")]
+                    if matches!(this.peek(it)?, Token::Colon) {
+                        let _ = parse_type_annotation(this, it)?;
+                    }
+                    if matches!(this.peek(it)?, Token::Comma) {
+                        this.eat(it);
+                    } else {
+                        break;
+                    }
+                }
+                expect_token!(this it CloseParen);
+                return build_arrow_function(this, mc, f, it, params, start.0);
+            }
             _ => {}
         }
     }
@@ -4133,12 +4250,16 @@ fn grouping_or_arrow<'c>(
         in_param_list = matches!(this.peek(it)?, Token::Comma);
     }
     if in_param_list {
-        let mut params = vec![first];
+        let mut params = vec![Binder::Name(first)];
         while matches!(this.peek(it)?, Token::Comma) {
             this.eat(it); // ','
+            if matches!(this.peek(it)?, Token::OpenBrace | Token::OpenBracket) {
+                params.push(Binder::Pattern(destructure::parse_pattern(this, it)?));
+                continue;
+            }
             let (res, _) = this.pop(it);
             match res? {
-                Token::Identifier(n) => params.push(n),
+                Token::Identifier(n) => params.push(Binder::Name(n)),
                 other => return Err(this.error_at(SiltError::InvalidTokenPlacement(other))),
             }
             // optional type annotation on each subsequent param (parsed and
@@ -4156,7 +4277,7 @@ fn grouping_or_arrow<'c>(
             this.eat(it); // ')'
             if matches!(this.peek(it)?, Token::ArrowFunction) {
                 // `(a) -> …` — single parenthesized parameter
-                build_arrow_function(this, mc, f, it, vec![first], start.0)
+                build_arrow_function(this, mc, f, it, vec![Binder::Name(first)], start.0)
             } else {
                 // `(a)` — ordinary parenthesized variable; emit its getter
                 let (_set, getter) = resolve_etters(this, mc, f, it, first);

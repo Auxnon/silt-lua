@@ -13,6 +13,10 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Added
 
+- Destructuring: `local {x, y = py} = v` by field name, `local [a, b] = t` by position,
+  also after `:=` and `=`, as `for` variables and as function and arrow parameters.
+  Compiles to plain field reads; names can be typed.
+- `v:unpack()` / `vec.unpack(v)`: a vector's components as separate values.
 - Ray tests in the `vec` library, on a ray given as two vec3s (origin, direction):
   `ray_plane`, `ray_sphere`, `ray_box`, `ray_triangle`, each returning the distance
   `t` or nil; plus `reflect` and `lerp`.
@@ -34,6 +38,10 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
   (`return ...` returned the function itself). Parentheses cut to one value
   (`(f())`, `(...)`), and `return (f())` is no longer a tail call. `f()()` no
   longer passes f's extra results to the function it returns.
+- `:=` short declarations work (they failed on every use), including `a, b := …`.
+- With implicit returns on, a function ending in an assignment returned junk (the
+  function itself, the table, or the new value); it now returns nothing.
+- `return f()` with a native `f` (`return table.unpack(t)`) returns all its results.
 - Spreading a long native result (`table.unpack` of hundreds of values) no longer
   overflows the stack; more than 255 arguments to one call is a clear error.
 - `...` before the end of a list gives its first value, as in Lua: `g(..., x)`

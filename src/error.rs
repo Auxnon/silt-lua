@@ -33,6 +33,10 @@ pub enum SiltError {
     InvalidVarArgUsage,
     InvalidVarArgAssignment,
     ShortDeclareNotStatement,
+    ExpectedPattern,
+    NestedPattern,
+    PatternTakesOneValue,
+    PatternTypeOnAssignment,
     ChunkCorrupt,
 
     //expression errors
@@ -209,6 +213,14 @@ impl std::fmt::Display for SiltError {
             Self::InvalidVarArgParam => write!(f, "vararg is not last param in function"),
             Self::InvalidVarArgUsage => write!(f, "vararg used outside of vararg function"),
             Self::InvalidVarArgAssignment => write!(f, "cannot assign to a vararg"),
+            Self::ExpectedPattern => {
+                write!(f, "expected a pattern of names: '{{x, y = py}}' by field or '[a, b]' by position")
+            }
+            Self::NestedPattern => write!(f, "patterns can't be nested yet; take the inner value apart separately"),
+            Self::PatternTakesOneValue => write!(f, "a pattern takes apart one value"),
+            Self::PatternTypeOnAssignment => {
+                write!(f, "types go on declarations ('local {{x: T}} = v' or ':='), not on assignment")
+            }
             Self::ShortDeclareNotStatement => {
                 write!(f, "':=' declares locals, so it can only start a statement")
             }

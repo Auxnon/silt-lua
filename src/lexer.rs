@@ -3,6 +3,7 @@ use crate::{
     token::{Flag, Operator, Token},
 };
 
+#[derive(Clone)]
 enum Mode {
     Normal,
     Flag,
@@ -10,6 +11,7 @@ enum Mode {
     Typer,
     // LookAhead,
 }
+#[derive(Clone)]
 pub struct Lexer<'c> {
     pub source: &'c str,
     pub iterator: std::iter::Peekable<std::vec::IntoIter<char>>,
