@@ -203,10 +203,6 @@ fn vector_field<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, Sil
                 (Value::Vec4(v), b'y') => Some(v.0.y),
                 (Value::Vec4(v), b'z') => Some(v.0.z),
                 (Value::Vec4(v), b'w') => Some(v.0.w),
-                (Value::Quat(v), b'x') => Some(v.0.x),
-                (Value::Quat(v), b'y') => Some(v.0.y),
-                (Value::Quat(v), b'z') => Some(v.0.z),
-                (Value::Quat(v), b'w') => Some(v.0.w),
                 _ => None,
             };
             if let Some(c) = c {
@@ -214,7 +210,47 @@ fn vector_field<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, Sil
             }
         }
     }
+    vector_field_rest(v, key)
+}
+
+/// `vector_field` past the vec2/3/4 components: a quat's, or the error. Out of
+/// line so `vector_field` stays small enough to inline into the dispatch loop.
+#[cold]
+#[inline(never)]
+fn vector_field_rest<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, SiltError> {
+    #[cfg(feature = "vector")]
+    if let Value::Quat(q) = v {
+        if let Some(c) = quat_field(q, key) {
+            return Ok(c);
+        }
+    }
     Err(not_a_vector_field(v, key))
+}
+
+/// A quat's `.x/.y/.z/.w` (see `vector_field_rest`).
+#[cfg(feature = "vector")]
+fn quat_field<'gc>(q: &crate::vec::Quat, key: &Value<'gc>) -> Option<Value<'gc>> {
+    let Value::String(s) = key else { return None };
+    let c = match s.as_str().as_bytes() {
+        b"x" => q.0.x,
+        b"y" => q.0.y,
+        b"z" => q.0.z,
+        b"w" => q.0.w,
+        _ => return None,
+    };
+    Some(Value::Number(c as f64))
+}
+
+/// `q * q` (Hamilton product) and `q * vec3` (rotation); any other operator or
+/// operand with a quat on the left is an error.
+#[cfg(feature = "vector")]
+#[inline(never)]
+fn quat_op<'gc>(op: MetaMethod, q: crate::vec::Quat, r: Value<'gc>) -> Result<Value<'gc>, SiltError> {
+    match (op, r) {
+        (MetaMethod::Mul, Value::Quat(r)) => Ok(Value::Quat(q * r)),
+        (MetaMethod::Mul, Value::Vec3(v)) => Ok(Value::Vec3(q * v)),
+        (op, other) => Err(SiltError::ExpOpValueWithValue(ValueTypes::Quat, op, other.to_error())),
+    }
 }
 
 #[cold]
@@ -461,6 +497,14 @@ macro_rules! binary_op  {
             (Value::Vec3(l), Value::Integer(r)) => Value::Vec3(l $op (r as f32)),
             #[cfg(feature = "vector")]
             (Value::Vec4(l), Value::Integer(r)) => Value::Vec4(l $op (r as f32)),
+            // Quaternions, after every number and vector case: `q * q` is the
+            // Hamilton product and `q * vec3` rotates the vector; nothing else
+            // takes a quat.
+            #[cfg(feature = "vector")]
+            (Value::Quat(q), rr) => match quat_op(MetaMethod::$opp, q, rr) {
+                Ok(v) => v,
+                Err(e) => break Err(e),
+            },
             (Value::Table(left), rr ) => {
                 table_meta_op!($lua, $ep, $frame, $frames, $frame_count, $code, $ip, left,  rr, $opp)
             },
@@ -2445,29 +2489,7 @@ impl<'gc> VM<'gc> {
                 OpCode::DEFINE_LOCAL { constant: _ } => todo!(),
                 OpCode::ADD => binary_op_push!(self, ep, frame, frames, frame_count, code, ip, +, Add),
                 OpCode::SUB => binary_op_push!(self, ep, frame, frames, frame_count, code, ip, -, Sub),
-                OpCode::MULTIPLY => {
-                    // Quaternions: `q * q` is the Hamilton product and `q * vec3`
-                    // rotates the vector; nothing else multiplies with a quat.
-                    #[cfg(feature = "vector")]
-                    if let Value::Quat(q) = self.stack[self.stack_count - 2] {
-                        let res = match self.stack[self.stack_count - 1] {
-                            Value::Quat(r) => Value::Quat(q * r),
-                            Value::Vec3(v) => Value::Vec3(q * v),
-                            ref other => {
-                                break Err(SiltError::ExpOpValueWithValue(
-                                    ValueTypes::Quat,
-                                    MetaMethod::Mul,
-                                    other.to_error(),
-                                ))
-                            }
-                        };
-                        self.stack_count -= 1;
-                        self.stack[self.stack_count - 1] = res;
-                        ip += 1;
-                        continue;
-                    }
-                    binary_op_push!(self, ep, frame, frames, frame_count, code, ip, *, Mul)
-                }
+                OpCode::MULTIPLY => binary_op_push!(self, ep, frame, frames, frame_count, code, ip, *, Mul),
                 OpCode::DIVIDE => {
                     let right = self.pop();
                     let left = self.pop();
