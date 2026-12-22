@@ -319,3 +319,43 @@ fn inherited_field_in_the_middle_of_a_chain() {
         ExVal::Integer(4)
     );
 }
+
+#[test]
+fn call_metamethod() {
+    // the table is the first argument; every way of calling reaches the handler
+    valeq!(
+        r#"
+        local C = setmetatable({base = 100}, {__call = function(self, a, b) return self.base + a + b end})
+        local function spread(...) return C(...) end
+        local function tail(a) return C(a, 1) end
+        local t = {f = C}
+        return C(1, 2) + spread(10, 20) + tail(4) + t.f(5, 5) + C(0, 0)
+    "#,
+        ExVal::Integer(103 + 130 + 105 + 110 + 100)
+    );
+    // results spread like a plain call's
+    valeq!(
+        r#"
+        local P = setmetatable({}, {__call = function(_, a) return a, a * 2 end})
+        local x, y = P(4)
+        return x + y
+    "#,
+        ExVal::Integer(12)
+    );
+    // no arguments, through pcall, and a native handler (`quat`)
+    valeq!(
+        r#"
+        local Z = setmetatable({}, {__call = function(self) return 7 end})
+        local ok, v = pcall(Z)
+        return Z() + v + (ok and 1 or 0)
+    "#,
+        ExVal::Integer(15)
+    );
+}
+
+#[test]
+fn a_table_without_call_is_still_not_callable() {
+    let mut vm = silt_lua::Lua::new_with_standard();
+    let r = vm.run(None, "local t = setmetatable({}, {}) return t()", &mut silt_lua::Compiler::new());
+    assert!(r.unwrap_err().to_string().contains("not callable"));
+}

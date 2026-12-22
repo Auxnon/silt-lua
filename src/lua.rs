@@ -227,6 +227,14 @@ fn vector_field_rest<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>
     Err(not_a_vector_field(v, key))
 }
 
+/// The `__call` handler of a table's metatable, if it has a callable one.
+fn call_handler<'gc>(v: &Value<'gc>) -> Option<Value<'gc>> {
+    let Value::Table(t) = v else { return None };
+    let Value::Table(meta) = t.borrow().get_metatable() else { return None };
+    let h = meta.borrow().get_str("__call").copied()?;
+    matches!(h, Value::Closure(_) | Value::NativeFunction(_)).then_some(h)
+}
+
 /// A quat's `.x/.y/.z/.w` (see `vector_field_rest`).
 #[cfg(feature = "vector")]
 fn quat_field<'gc>(q: &crate::vec::Quat, key: &Value<'gc>) -> Option<Value<'gc>> {
@@ -805,14 +813,6 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "vec4",
     #[cfg(feature = "vector")]
     "quat",
-    #[cfg(feature = "vector")]
-    "quat_axis",
-    #[cfg(feature = "vector")]
-    "quat_euler",
-    #[cfg(feature = "vector")]
-    "quat_between",
-    #[cfg(feature = "vector")]
-    "quat_look",
 ];
 
 pub struct Lua {
@@ -2022,6 +2022,31 @@ impl<'gc> VM<'gc> {
         result
     }
 
+    /// `t(...)` on a table whose metatable has `__call`: the stack holds `t` and
+    /// its `ar` arguments; put the handler below them, so `t` becomes its first
+    /// argument, and set `pending_multiret` so the CALL (re-run without moving
+    /// `ip`) counts `ar + 1` arguments from the stack. False if `value` has no
+    /// handler. Out of line: plain calls never get here.
+    #[cold]
+    #[inline(never)]
+    fn insert_call_handler(&mut self, value: Value<'gc>, ar: u8, arity: u8) -> bool {
+        let Some(handler) = call_handler(&value) else { return false };
+        if ar == u8::MAX {
+            return false;
+        }
+        self.ensure_stack_for(1);
+        let at = self.stack_count - ar as usize - 1;
+        for i in (at..self.stack_count).rev() {
+            self.stack[i + 1] = self.stack[i];
+        }
+        self.stack[at] = handler;
+        self.stack_count += 1;
+        // the CALL reads `arity + (stack_count - base) - 1` arguments
+        let from_base = ar as usize + 2 - arity as usize;
+        self.pending_multiret = Some(self.stack_count - from_base);
+        true
+    }
+
     pub(crate) fn call_protected(
         &mut self,
         mc: &Mutation<'gc>,
@@ -2045,7 +2070,15 @@ impl<'gc> VM<'gc> {
                     Ok(if vs.is_empty() { Value::Nil } else { vs.remove(0) })
                 }
             },
-            other => Err(SiltError::NotCallable(format!("{}", other))),
+            other => match call_handler(&other) {
+                Some(handler) => {
+                    let mut with_self = Vec::with_capacity(args.len() + 1);
+                    with_self.push(other);
+                    with_self.extend_from_slice(args);
+                    self.call_protected(mc, handler, &with_self)
+                }
+                None => Err(SiltError::NotCallable(format!("{}", other))),
+            },
         }
     }
 
@@ -2076,9 +2109,17 @@ impl<'gc> VM<'gc> {
             source: Some(name.to_string()),
             source_index: crate::error::SOURCE_INDEX_UNKNOWN,
         };
-        let args = match params.to_lua_multi(self, mc) {
+        let mut args = match params.to_lua_multi(self, mc) {
             Ok(v) => v,
             Err(e) => return Some(Err(err(e))),
+        };
+        // a table with `__call`: call its handler with the table first
+        let func = match call_handler(&func) {
+            Some(handler) => {
+                args.insert(0, func);
+                handler
+            }
+            None => func,
         };
         // Top-level entry, like `call_fn`: start from an empty stack and leave it
         // empty afterwards whatever the outcome.
@@ -3215,7 +3256,7 @@ impl<'gc> VM<'gc> {
                         // (arity - 1, the trailing call counted as one) plus however many
                         // values it produced (stack_count - base). Frames record the
                         // count in a byte.
-                        let n = (arity as usize - 1) + (self.stack_count - base);
+                        let n = (arity as usize + (self.stack_count - base)) - 1;
                         match u8::try_from(n) {
                             Ok(n) => n,
                             Err(_) => break Err(too_many_arguments(n)),
@@ -3399,7 +3440,12 @@ impl<'gc> VM<'gc> {
                             pause_point!();
                         }
                         _ => {
-                            break Err(SiltError::NotCallable(format!("Value: {}", value)));
+                            // a table with `__call`: run this CALL again on its handler
+                            let callee = *value;
+                            if self.insert_call_handler(callee, ar, arity) {
+                                continue;
+                            }
+                            break Err(SiltError::NotCallable(format!("Value: {}", callee)));
                         }
                     }
                 }
@@ -4577,19 +4623,26 @@ impl<'gc> VM<'gc> {
         self.string_lib = string_t;
         self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "string")), string_t);
 
-        // Vector library (feature `vector`): global `vec2`/`vec3`/`vec4` and `quat*`
-        // constructors and the `vec` method table shared by vectors and quats
+        // Vector library (feature `vector`): global `vec2`/`vec3`/`vec4` constructors,
+        // the `quat` constructor table, and the `vec` method table shared by vectors and quats
         // (`v:length()` etc., dispatched like the string library).
         #[cfg(feature = "vector")]
         {
             self.register_native_function(mc, "vec2", crate::vector_lib::vec2);
             self.register_native_function(mc, "vec3", crate::vector_lib::vec3);
             self.register_native_function(mc, "vec4", crate::vector_lib::vec4);
-            self.register_native_function(mc, "quat", crate::vector_lib::quat);
-            self.register_native_function(mc, "quat_axis", crate::vector_lib::quat_axis);
-            self.register_native_function(mc, "quat_euler", crate::vector_lib::quat_euler);
-            self.register_native_function(mc, "quat_between", crate::vector_lib::quat_between);
-            self.register_native_function(mc, "quat_look", crate::vector_lib::quat_look);
+            // `quat` is a table of constructors (`quat.axis`, ...) that can also be
+            // called: `quat(x, y, z, w)` / `quat()` go through its `__call`.
+            let mut quat = self.raw_table();
+            self.register_native_function_to(mc, &mut quat, "axis", crate::vector_lib::quat_axis);
+            self.register_native_function_to(mc, &mut quat, "euler", crate::vector_lib::quat_euler);
+            self.register_native_function_to(mc, &mut quat, "between", crate::vector_lib::quat_between);
+            self.register_native_function_to(mc, &mut quat, "look", crate::vector_lib::quat_look);
+            let mut quat_meta = self.raw_table();
+            self.register_native_function_to(mc, &mut quat_meta, "__call", crate::vector_lib::quat_call);
+            quat.set_metatable(self.wrap_table(mc, quat_meta));
+            let quat_t = self.wrap_table(mc, quat);
+            self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "quat")), quat_t);
             let mut vec = self.raw_table();
             self.register_native_function_to(mc, &mut vec, "length", crate::vector_lib::length);
             self.register_native_function_to(

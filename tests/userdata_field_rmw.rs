@@ -189,7 +189,7 @@ fn vec3_field_read_modify_write() {
     float("local u = counter() u.pos += vec3(1, 0, 0) u.pos += vec3(1, 10, 0) return u.pos.x + u.pos.y", 15.0);
     float("local u = counter() u.pos *= 2 return u.pos.z", 6.0);
     float("local u = counter() u.pos = u.pos:with_y(9) return u.pos.y", 9.0);
-    int("local u = counter() u.pos = quat_axis(vec3(0, 0, 1), math.pi) * u.pos return math.floor(u.pos.x + 0.5)", -1);
+    int("local u = counter() u.pos = quat.axis(vec3(0, 0, 1), math.pi) * u.pos return math.floor(u.pos.x + 0.5)", -1);
     // a component cannot be assigned through the field: vectors are values
     assert!(run("local u = counter() u.pos.x = 5").unwrap_err().contains("read-only"));
 }

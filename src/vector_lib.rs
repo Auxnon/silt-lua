@@ -525,15 +525,25 @@ pub fn quat<'l>(
     Ok(Value::Quat(Quat::new(c(&x, 1)?, c(&y, 2)?, c(&z, 3)?, c(&w, 4)?)))
 }
 
-/// `quat_axis(axis, angle)` — rotation of `angle` radians about `axis` (right-handed;
+/// `quat(x, y, z, w)` through the `quat` table's `__call`: the table itself
+/// comes first and is ignored.
+pub fn quat_call<'l>(
+    vm: &mut VM<'l>,
+    mc: &Mutation<'l>,
+    (_quat, x, y, z, w): (Value<'l>, Value<'l>, Value<'l>, Value<'l>, Value<'l>),
+) -> InnerResult<'l> {
+    quat(vm, mc, (x, y, z, w))
+}
+
+/// `quat.axis(axis, angle)` — rotation of `angle` radians about `axis` (right-handed;
 /// the axis is normalized for you). A zero axis gives the identity.
 pub fn quat_axis<'l>(
     _: &mut VM<'l>,
     _: &Mutation<'l>,
     (axis, angle): (Value<'l>, Value<'l>),
 ) -> InnerResult<'l> {
-    let axis = want_vec3(&axis, "quat_axis", 1)?.normalize_or_zero();
-    let angle = num_opt(&angle).ok_or_else(|| bad_number("quat_axis", 2))?;
+    let axis = want_vec3(&axis, "quat.axis", 1)?.normalize_or_zero();
+    let angle = num_opt(&angle).ok_or_else(|| bad_number("quat.axis", 2))?;
     Ok(Value::Quat(Quat(if axis == glam::Vec3::ZERO {
         glam::Quat::IDENTITY
     } else {
@@ -541,14 +551,14 @@ pub fn quat_axis<'l>(
     })))
 }
 
-/// `quat_euler(x, y, z)` — from Euler angles in radians, XYZ order: equal to
-/// `quat_axis(X, x) * quat_axis(Y, y) * quat_axis(Z, z)`. Inverse of `q:euler()`.
+/// `quat.euler(x, y, z)` — from Euler angles in radians, XYZ order: equal to
+/// `quat.axis(X, x) * quat.axis(Y, y) * quat.axis(Z, z)`. Inverse of `q:euler()`.
 pub fn quat_euler<'l>(
     _: &mut VM<'l>,
     _: &Mutation<'l>,
     (x, y, z): (Value<'l>, Value<'l>, Value<'l>),
 ) -> InnerResult<'l> {
-    let c = |v: &Value<'l>, arg| num_opt(v).ok_or_else(|| bad_number("quat_euler", arg));
+    let c = |v: &Value<'l>, arg| num_opt(v).ok_or_else(|| bad_number("quat.euler", arg));
     Ok(Value::Quat(Quat(glam::Quat::from_euler(
         glam::EulerRot::XYZ,
         c(&x, 1)?,
@@ -557,15 +567,15 @@ pub fn quat_euler<'l>(
     ))))
 }
 
-/// `quat_between(a, b)` — the shortest-arc rotation taking direction `a` to direction
+/// `quat.between(a, b)` — the shortest-arc rotation taking direction `a` to direction
 /// `b` (neither needs to be unit length). A zero vector gives the identity.
 pub fn quat_between<'l>(
     _: &mut VM<'l>,
     _: &Mutation<'l>,
     (a, b): (Value<'l>, Value<'l>),
 ) -> InnerResult<'l> {
-    let a = want_vec3(&a, "quat_between", 1)?.normalize_or_zero();
-    let b = want_vec3(&b, "quat_between", 2)?.normalize_or_zero();
+    let a = want_vec3(&a, "quat.between", 1)?.normalize_or_zero();
+    let b = want_vec3(&b, "quat.between", 2)?.normalize_or_zero();
     Ok(Value::Quat(Quat(if a == glam::Vec3::ZERO || b == glam::Vec3::ZERO {
         glam::Quat::IDENTITY
     } else {
@@ -573,7 +583,7 @@ pub fn quat_between<'l>(
     })))
 }
 
-/// `quat_look(dir, up)` — the rotation that maps local +Z onto `dir`, with local +Y as
+/// `quat.look(dir, up)` — the rotation that maps local +Z onto `dir`, with local +Y as
 /// close to `up` as that allows (and local +X = `up × dir`, a right-handed basis).
 /// `up` defaults to `vec3(0, 1, 0)`; when `up` is parallel to `dir` an arbitrary
 /// perpendicular is used instead. A zero `dir` gives the identity.
@@ -582,10 +592,10 @@ pub fn quat_look<'l>(
     _: &Mutation<'l>,
     (dir, up): (Value<'l>, Value<'l>),
 ) -> InnerResult<'l> {
-    let f = want_vec3(&dir, "quat_look", 1)?.normalize_or_zero();
+    let f = want_vec3(&dir, "quat.look", 1)?.normalize_or_zero();
     let up = match up {
         Value::Nil => glam::Vec3::Y,
-        ref v => want_vec3(v, "quat_look", 2)?,
+        ref v => want_vec3(v, "quat.look", 2)?,
     };
     if f == glam::Vec3::ZERO {
         return Ok(Value::Quat(Quat(glam::Quat::IDENTITY)));
@@ -617,7 +627,7 @@ pub fn slerp<'l>(
 }
 
 /// `q:euler()` — three numbers `x, y, z`: the XYZ Euler angles in radians, such that
-/// `quat_euler(q:euler())` is the same rotation.
+/// `quat.euler(q:euler())` is the same rotation.
 pub fn euler<'l>(
     _: &mut VM<'l>,
     _: &Mutation<'l>,
