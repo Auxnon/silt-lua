@@ -8,7 +8,7 @@ use std::{
 use gc_arena::{lock::RefLock, Collect, Gc, Mutation};
 
 #[cfg(feature = "vector")]
-use crate::vec::{Vec2, Vec3, Vec4};
+use crate::vec::{Quat, Vec2, Vec3, Vec4};
 use crate::{
     error::{SiltError, ValueTypes},
     function::{Closure, FunctionObject, WrappedFn},
@@ -85,6 +85,8 @@ pub enum Value<'gc> {
     Vec3(Vec3),
     #[cfg(feature = "vector")]
     Vec4(Vec4),
+    #[cfg(feature = "vector")]
+    Quat(Quat),
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +106,8 @@ pub enum ExVal {
     Vec3(Vec3),
     #[cfg(feature = "vector")]
     Vec4(Vec4),
+    #[cfg(feature = "vector")]
+    Quat(Quat),
 }
 
 /// A float as Lua 5.4 writes it (`%.14g`, then `.0` if that reads as an
@@ -163,6 +167,8 @@ impl ExVal {
             ExVal::Vec3(v) => Value::Vec3(*v),
             #[cfg(feature = "vector")]
             ExVal::Vec4(v) => Value::Vec4(*v),
+            #[cfg(feature = "vector")]
+            ExVal::Quat(v) => Value::Quat(*v),
         })
     }
     pub fn coerce_string(&self) -> String {
@@ -182,6 +188,8 @@ impl ExVal {
             ExVal::Vec3(v) => v.to_string(),
             #[cfg(feature = "vector")]
             ExVal::Vec4(v) => v.to_string(),
+            #[cfg(feature = "vector")]
+            ExVal::Quat(v) => v.to_string(),
         }
     }
 }
@@ -242,6 +250,8 @@ impl From<Value<'_>> for ExVal {
             Value::Vec3(v) => ExVal::Vec3(v),
             #[cfg(feature = "vector")]
             Value::Vec4(v) => ExVal::Vec4(v),
+            #[cfg(feature = "vector")]
+            Value::Quat(v) => ExVal::Quat(v),
         }
     }
 }
@@ -280,6 +290,8 @@ impl std::fmt::Display for ExVal {
             ExVal::Vec3(v) => write!(f, "{}", v),
             #[cfg(feature = "vector")]
             ExVal::Vec4(v) => write!(f, "{}", v),
+            #[cfg(feature = "vector")]
+            ExVal::Quat(v) => write!(f, "{}", v),
         }
     }
 }
@@ -312,6 +324,8 @@ impl std::fmt::Display for Value<'_> {
             Value::Vec3(v) => write!(f, "{}", v),
             #[cfg(feature = "vector")]
             Value::Vec4(v) => write!(f, "{}", v),
+            #[cfg(feature = "vector")]
+            Value::Quat(v) => write!(f, "{}", v),
             // Value::UserData(u) => write!(f, "{}", v),
         }
     }
@@ -345,6 +359,8 @@ impl<'v> Value<'v> {
             Value::Vec3(_) => ValueTypes::Vec3,
             #[cfg(feature = "vector")]
             Value::Vec4(_) => ValueTypes::Vec4,
+            #[cfg(feature = "vector")]
+            Value::Quat(_) => ValueTypes::Quat,
         }
     }
     /// Lua `type()` name. Integers/floats/infinity are all "number"; any callable
@@ -364,6 +380,8 @@ impl<'v> Value<'v> {
             Value::Vec3(_) => "vec3",
             #[cfg(feature = "vector")]
             Value::Vec4(_) => "vec4",
+            #[cfg(feature = "vector")]
+            Value::Quat(_) => "quat",
         }
     }
 
@@ -406,6 +424,8 @@ impl<'v> Value<'v> {
             Value::Vec3(v) => v.to_string(),
             #[cfg(feature = "vector")]
             Value::Vec4(v) => v.to_string(),
+            #[cfg(feature = "vector")]
+            Value::Quat(v) => v.to_string(),
         }
     }
 
@@ -521,6 +541,8 @@ impl PartialEq for Value<'_> {
             (Value::Vec3(i), Value::Vec3(j)) => i == j,
             #[cfg(feature = "vector")]
             (Value::Vec4(i), Value::Vec4(j)) => i == j,
+            #[cfg(feature = "vector")]
+            (Value::Quat(i), Value::Quat(j)) => i == j,
             _ => false,
         }
     }
@@ -1953,6 +1975,7 @@ mod vector_conversions {
     vec_conv!(Vec2, glam::Vec2, Vec2, "vec2");
     vec_conv!(Vec3, glam::Vec3, Vec3, "vec3");
     vec_conv!(Vec4, glam::Vec4, Vec4, "vec4");
+    vec_conv!(Quat, glam::Quat, Quat, "quat");
 }
 
 impl<'v> Value<'v> {

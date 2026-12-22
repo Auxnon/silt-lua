@@ -608,6 +608,11 @@ impl<'v> Table<'v> {
         self.meta = Some(metatable);
     }
 
+    #[inline]
+    pub fn has_metatable(&self) -> bool {
+        self.meta.is_some()
+    }
+
     pub fn get_metatable(&self) -> Value<'v> {
         self.meta.clone().unwrap_or(Value::Nil)
     }
@@ -619,6 +624,19 @@ impl<'v> Table<'v> {
     pub fn meta_index(&self) -> Option<Value<'v>> {
         if let Some(Value::Table(mt)) = &self.meta {
             let v = mt.borrow().get_str("__index").copied().unwrap_or_default();
+            if !matches!(v, Value::Nil) {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// The raw `__newindex` metafield (a table or a function), if any. Tables without
+    /// a metatable — nearly all of them — answer from the `meta` check alone.
+    #[inline]
+    pub fn meta_newindex(&self) -> Option<Value<'v>> {
+        if let Some(Value::Table(mt)) = &self.meta {
+            let v = mt.borrow().get_str("__newindex").copied().unwrap_or_default();
             if !matches!(v, Value::Nil) {
                 return Some(v);
             }

@@ -1,4 +1,4 @@
-use std::{borrow::BorrowMut, cell::RefCell, mem::take, ops::DerefMut, rc::Rc};
+use std::{borrow::BorrowMut, cell::RefCell, mem::take, rc::Rc};
 
 use colored::Colorize;
 use gc_arena::{lock::RefLock, Arena, Collect, Gc, Mutation, Rootable};
@@ -179,7 +179,7 @@ fn too_many_arguments(n: usize) -> SiltError {
 #[inline]
 fn is_vector(v: &Value<'_>) -> bool {
     #[cfg(feature = "vector")]
-    if let Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) = v {
+    if let Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) = v {
         return true;
     }
     let _ = v;
@@ -210,7 +210,55 @@ fn vector_field<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, Sil
             }
         }
     }
+    vector_field_rest(v, key)
+}
+
+/// `vector_field` past the vec2/3/4 components: a quat's, or the error. Out of
+/// line so `vector_field` stays small enough to inline into the dispatch loop.
+#[cold]
+#[inline(never)]
+fn vector_field_rest<'gc>(v: &Value<'gc>, key: &Value<'gc>) -> Result<Value<'gc>, SiltError> {
+    #[cfg(feature = "vector")]
+    if let Value::Quat(q) = v {
+        if let Some(c) = quat_field(q, key) {
+            return Ok(c);
+        }
+    }
     Err(not_a_vector_field(v, key))
+}
+
+/// The `__call` handler of a table's metatable, if it has a callable one.
+fn call_handler<'gc>(v: &Value<'gc>) -> Option<Value<'gc>> {
+    let Value::Table(t) = v else { return None };
+    let Value::Table(meta) = t.borrow().get_metatable() else { return None };
+    let h = meta.borrow().get_str("__call").copied()?;
+    matches!(h, Value::Closure(_) | Value::NativeFunction(_)).then_some(h)
+}
+
+/// A quat's `.x/.y/.z/.w` (see `vector_field_rest`).
+#[cfg(feature = "vector")]
+fn quat_field<'gc>(q: &crate::vec::Quat, key: &Value<'gc>) -> Option<Value<'gc>> {
+    let Value::String(s) = key else { return None };
+    let c = match s.as_str().as_bytes() {
+        b"x" => q.0.x,
+        b"y" => q.0.y,
+        b"z" => q.0.z,
+        b"w" => q.0.w,
+        _ => return None,
+    };
+    Some(Value::Number(c as f64))
+}
+
+/// `q * q` (Hamilton product) and `q * vec3` (rotation); any other operator or
+/// operand with a quat on the left is an error.
+#[cfg(feature = "vector")]
+#[inline(never)]
+fn quat_op<'gc>(op: MetaMethod, q: crate::vec::Quat, r: Value<'gc>) -> Result<Value<'gc>, SiltError> {
+    match (op, r) {
+        (MetaMethod::Mul, Value::Quat(r)) => Ok(Value::Quat(q * r)),
+        (MetaMethod::Mul, Value::Vec3(v)) => Ok(Value::Vec3(q * v)),
+        (op, other) => Err(SiltError::ExpOpValueWithValue(ValueTypes::Quat, op, other.to_error())),
+    }
 }
 
 #[cold]
@@ -457,6 +505,14 @@ macro_rules! binary_op  {
             (Value::Vec3(l), Value::Integer(r)) => Value::Vec3(l $op (r as f32)),
             #[cfg(feature = "vector")]
             (Value::Vec4(l), Value::Integer(r)) => Value::Vec4(l $op (r as f32)),
+            // Quaternions, after every number and vector case: `q * q` is the
+            // Hamilton product and `q * vec3` rotates the vector; nothing else
+            // takes a quat.
+            #[cfg(feature = "vector")]
+            (Value::Quat(q), rr) => match quat_op(MetaMethod::$opp, q, rr) {
+                Ok(v) => v,
+                Err(e) => break Err(e),
+            },
             (Value::Table(left), rr ) => {
                 table_meta_op!($lua, $ep, $frame, $frames, $frame_count, $code, $ip, left,  rr, $opp)
             },
@@ -738,6 +794,8 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "error",
     "pcall",
     "select",
+    "rawget",
+    "rawset",
     "next",
     "pairs",
     "ipairs",
@@ -753,6 +811,8 @@ pub const STANDARD_GLOBALS: &[&str] = &[
     "vec3",
     #[cfg(feature = "vector")]
     "vec4",
+    #[cfg(feature = "vector")]
+    "quat",
 ];
 
 pub struct Lua {
@@ -1201,6 +1261,11 @@ pub struct VM<'gc> {
     userdata_stack: Option<UDVec>,
     /// Used to quickly run in-VM functions externally
     external_functions: Vec<Gc<'gc, FunctionObject<'gc>>>,
+    /// Set by `run_closure` for the loop it is about to start: hand the result back
+    /// as a real `Value` in `raw_result` instead of converting it to an `ExVal`.
+    raw_return: bool,
+    /// The value returned by the last nested run that asked for `raw_return`.
+    raw_result: Value<'gc>,
     /// Snippets: the value the last root `RETURN` produced (so a closure a script returns can
     /// be extracted — `ExVal` has no function form).
     #[cfg(feature = "snippets")]
@@ -1254,6 +1319,11 @@ const STACK_HEADROOM: usize = 256;
 /// Hard cap on stack height; a call past this is a `StackOverflow` error rather
 /// than unbounded growth (PUC-Lua's LUAI_MAXSTACK is the same figure).
 const MAX_STACK: usize = 1_000_000;
+/// How deep interpreter loops may nest (a native or metamethod calling back into a
+/// script function starts a new loop on the Rust stack). Each level costs roughly
+/// 40 KB of stack in a debug build (the unoptimized dispatch loop's frame) and under
+/// 10 KB optimized, so these stay well inside a 2 MB thread stack.
+const MAX_NESTED_RUNS: u32 = if cfg!(debug_assertions) { 24 } else { 64 };
 
 /// Per-run context threaded through the interpreter: the GC mutation handle.
 pub(crate) struct Ephemeral<'a, 'g> {
@@ -1334,6 +1404,8 @@ impl<'gc> VM<'gc> {
             userdata_registry: UserDataRegistry::new(),
             userdata_stack: Some(UDVec(vec![])),
             external_functions: vec![],
+            raw_return: false,
+            raw_result: Value::Nil,
             #[cfg(feature = "snippets")]
             last_return: None,
             #[cfg(feature = "snippets")]
@@ -1580,12 +1652,32 @@ impl<'gc> VM<'gc> {
         self.finish_run(mc, Finish::Chunk, out)
     }
 
-    /// dump all newest userdata as weak references but keep atomic strong references within the lua
-    /// vm. Ideally garbage collected
+    /// Take the weak handles of the userdata created since the last drain (the VM keeps
+    /// the strong references; a handle whose userdata was collected reports
+    /// `is_dropped()`).
+    ///
+    /// A host that never drains does not leak: once the list holds a few hundred
+    /// entries, handles whose userdata has been collected are swept out as new ones
+    /// are added, so it stays proportional to the number of live userdata. A swept
+    /// handle is simply absent from the next drain, and after a sweep
+    /// `UserDataWrapper::stack_index` (the position at creation) no longer matches the
+    /// handle's position in the drained list. Hosts that have no use for the list can
+    /// turn it off with [`set_userdata_tracking`](Self::set_userdata_tracking).
     pub fn drain_userdata(&mut self) -> Vec<WeakWrapper> {
         match &mut self.userdata_stack {
             Some(u) => std::mem::take(&mut u.0),
             None => vec![],
+        }
+    }
+
+    /// Whether `create_userdata` records a weak handle for [`drain_userdata`]
+    /// (on by default). Turning it off drops any handles not yet drained and makes
+    /// creation cheaper; `drain_userdata` then returns nothing.
+    pub fn set_userdata_tracking(&mut self, on: bool) {
+        match (on, &self.userdata_stack) {
+            (true, None) => self.userdata_stack = Some(UDVec(vec![])),
+            (false, Some(_)) => self.userdata_stack = None,
+            _ => {}
         }
     }
 
@@ -1840,12 +1932,29 @@ impl<'gc> VM<'gc> {
     /// current stack top, leaving the caller's stack and frames intact. Shared by
     /// [`call_protected`](Self::call_protected) and [`call_global`](Self::call_global);
     /// returns the full `ErrorOut` so callers that report errors keep the location.
+    ///
+    /// With `raw` the result is left in `self.raw_result` as a real `Value` (and the
+    /// returned `ExVal` is nil): a table, function or userdata keeps its identity.
     fn run_closure(
         &mut self,
         mc: &Mutation<'gc>,
         c: Gc<'gc, Closure<'gc>>,
         args: &[Value<'gc>],
+        raw: bool,
     ) -> Result<ExVal, ErrorOut> {
+        // Each nested loop is a Rust stack frame; bound them like Lua's C-call limit
+        // so runaway re-entry (`f = function() pcall(f) end`) is an error, not a crash.
+        if self.depth >= MAX_NESTED_RUNS {
+            return Err(ErrorOut {
+                errors: vec![ErrorTuple {
+                    code: SiltError::StackOverflow,
+                    location: (0, 0),
+                    end: None,
+                }],
+                source: None,
+                source_index: crate::error::SOURCE_INDEX_UNKNOWN,
+            });
+        }
         // The nested run starts exactly where the outer `ep` points (the
         // ep.ip == stack[stack_count] invariant), so it cannot disturb the
         // caller's live values below this point.
@@ -1902,13 +2011,40 @@ impl<'gc> VM<'gc> {
         // the running function for the duration, then restore.
         let saved_body = self.body;
         self.body = c.function;
+        self.raw_return = raw;
         let result = self.process(&mut ep, vec![frame]);
+        self.raw_return = false;
         self.body = saved_body;
         // Reclaim everything the protected run left above the entry point and
         // close any upvalues it opened, on both success and failure.
         self.close_upvalues_by_return(mc, snapshot);
         self.stack_count = snapshot;
         result
+    }
+
+    /// `t(...)` on a table whose metatable has `__call`: the stack holds `t` and
+    /// its `ar` arguments; put the handler below them, so `t` becomes its first
+    /// argument, and set `pending_multiret` so the CALL (re-run without moving
+    /// `ip`) counts `ar + 1` arguments from the stack. False if `value` has no
+    /// handler. Out of line: plain calls never get here.
+    #[cold]
+    #[inline(never)]
+    fn insert_call_handler(&mut self, value: Value<'gc>, ar: u8, arity: u8) -> bool {
+        let Some(handler) = call_handler(&value) else { return false };
+        if ar == u8::MAX {
+            return false;
+        }
+        self.ensure_stack_for(1);
+        let at = self.stack_count - ar as usize - 1;
+        for i in (at..self.stack_count).rev() {
+            self.stack[i + 1] = self.stack[i];
+        }
+        self.stack[at] = handler;
+        self.stack_count += 1;
+        // the CALL reads `arity + (stack_count - base) - 1` arguments
+        let from_base = ar as usize + 2 - arity as usize;
+        self.pending_multiret = Some(self.stack_count - from_base);
+        true
     }
 
     pub(crate) fn call_protected(
@@ -1918,8 +2054,8 @@ impl<'gc> VM<'gc> {
         args: &[Value<'gc>],
     ) -> Result<Value<'gc>, SiltError> {
         match func {
-            Value::Closure(c) => match self.run_closure(mc, c, args) {
-                Ok(ex) => ex.into_value(self, mc),
+            Value::Closure(c) => match self.run_closure(mc, c, args, true) {
+                Ok(_) => Ok(std::mem::take(&mut self.raw_result)),
                 Err(mut eo) => Err(eo
                     .errors
                     .pop()
@@ -1934,7 +2070,15 @@ impl<'gc> VM<'gc> {
                     Ok(if vs.is_empty() { Value::Nil } else { vs.remove(0) })
                 }
             },
-            other => Err(SiltError::NotCallable(format!("{}", other))),
+            other => match call_handler(&other) {
+                Some(handler) => {
+                    let mut with_self = Vec::with_capacity(args.len() + 1);
+                    with_self.push(other);
+                    with_self.extend_from_slice(args);
+                    self.call_protected(mc, handler, &with_self)
+                }
+                None => Err(SiltError::NotCallable(format!("{}", other))),
+            },
         }
     }
 
@@ -1965,15 +2109,23 @@ impl<'gc> VM<'gc> {
             source: Some(name.to_string()),
             source_index: crate::error::SOURCE_INDEX_UNKNOWN,
         };
-        let args = match params.to_lua_multi(self, mc) {
+        let mut args = match params.to_lua_multi(self, mc) {
             Ok(v) => v,
             Err(e) => return Some(Err(err(e))),
+        };
+        // a table with `__call`: call its handler with the table first
+        let func = match call_handler(&func) {
+            Some(handler) => {
+                args.insert(0, func);
+                handler
+            }
+            None => func,
         };
         // Top-level entry, like `call_fn`: start from an empty stack and leave it
         // empty afterwards whatever the outcome.
         self.stack_count = 0;
         let out = match func {
-            Value::Closure(c) => self.run_closure(mc, c, &args),
+            Value::Closure(c) => self.run_closure(mc, c, &args, false),
             Value::NativeFunction(nf) => match nf.f.call(self, mc, &args) {
                 Ok(_) => Ok(ExVal::Nil),
                 Err(e) => Err(err(e)),
@@ -2061,6 +2213,8 @@ impl<'gc> VM<'gc> {
         let mut step_count = 0;
         // Only the outermost loop of a `Lua`-driven run may park itself.
         let may_pause = self.yieldable && self.depth == 1;
+        // Applies to this loop only, not to loops nested inside it.
+        let raw_return = std::mem::take(&mut self.raw_return);
         let mut paused = false;
         // After an allocating instruction: if the collector is owed enough work, step
         // past it, park the frames and return so `Lua::drive` can collect and resume.
@@ -2130,6 +2284,10 @@ impl<'gc> VM<'gc> {
                         #[cfg(feature = "snippets")]
                         {
                             self.last_return = Some(out.clone());
+                        }
+                        if raw_return {
+                            self.raw_result = out;
+                            return Ok(ExVal::Nil);
                         }
                         return Ok(out.into());
                     }
@@ -2637,6 +2795,12 @@ impl<'gc> VM<'gc> {
                             self.pop();
                             self.push(Value::Vec4(nv))
                         }
+                        #[cfg(feature = "vector")]
+                        Value::Quat(v) => {
+                            let nv = -*v;
+                            self.pop();
+                            self.push(Value::Quat(nv))
+                        }
                         // None => Err(SiltError::EarlyEndOfFile)?,
                         c => break Err(SiltError::ExpInvalidNegation(c.to_error())),
                     }
@@ -3092,7 +3256,7 @@ impl<'gc> VM<'gc> {
                         // (arity - 1, the trailing call counted as one) plus however many
                         // values it produced (stack_count - base). Frames record the
                         // count in a byte.
-                        let n = (arity as usize - 1) + (self.stack_count - base);
+                        let n = (arity as usize + (self.stack_count - base)) - 1;
                         match u8::try_from(n) {
                             Ok(n) => n,
                             Err(_) => break Err(too_many_arguments(n)),
@@ -3276,7 +3440,12 @@ impl<'gc> VM<'gc> {
                             pause_point!();
                         }
                         _ => {
-                            break Err(SiltError::NotCallable(format!("Value: {}", value)));
+                            // a table with `__call`: run this CALL again on its handler
+                            let callee = *value;
+                            if self.insert_call_handler(callee, ar, arity) {
+                                continue;
+                            }
+                            break Err(SiltError::NotCallable(format!("Value: {}", callee)));
                         }
                     }
                 }
@@ -3329,6 +3498,40 @@ impl<'gc> VM<'gc> {
                 }
                 OpCode::TABLE_SET { depth } => {
                     let value = self.pop();
+                    // The common single-key forms skip `operate_table`'s chain walk.
+                    if *depth == 1 {
+                        // `t.k = v` / `t[k] = v` on a table with no metatable (so no
+                        // `__newindex` to consult): store, then drop [t, key].
+                        if let Value::Table(t) = self.stack[self.stack_count - 2] {
+                            if !t.borrow().has_metatable() {
+                                let key = take(&mut self.stack[self.stack_count - 1]);
+                                t.borrow_mut(ep.mc).set(key, value);
+                                self.stack_count -= 2;
+                                self.stack[self.stack_count] = Value::Nil;
+                                ip += 1;
+                                continue;
+                            }
+                        }
+                        // `ud.field = v`: straight to the setter, then drop [ud, key].
+                        if let Value::UserData(ud) = self.stack[self.stack_count - 2] {
+                            let key = self.stack[self.stack_count - 1];
+                            if let Err(e) = crate::userdata::vm_integration::set_field_key(
+                                self,
+                                &self.userdata_registry,
+                                ep.mc,
+                                &ud.borrow(),
+                                &key,
+                                value,
+                            ) {
+                                break Err(e);
+                            }
+                            self.stack_count -= 2;
+                            self.stack[self.stack_count] = Value::Nil;
+                            self.stack[self.stack_count + 1] = Value::Nil;
+                            ip += 1;
+                            continue;
+                        }
+                    }
                     bubble!(match self.grab(*depth as usize + 1) {
                         // operate_table walks tables and userdata alike and pops
                         // the receiver + its `depth` keys, keeping the stack in
@@ -3361,7 +3564,10 @@ impl<'gc> VM<'gc> {
                     let key = Self::get_chunk(&frame).get_constant(*constant);
                     let receiver = self.peek().clone();
                     let method = match &receiver {
-                        Value::Table(t) => Self::meta_index_get(*t, &key),
+                        Value::Table(t) => match self.meta_index_get(ep.mc, *t, &key) {
+                            Ok(v) => v,
+                            Err(e) => break Err(e),
+                        },
                         // Strings dispatch methods through the `string` library
                         // (Lua's string metatable: `("x"):upper()` == string.upper("x")).
                         Value::String(_) => match self.string_lib {
@@ -3371,7 +3577,7 @@ impl<'gc> VM<'gc> {
                         // Vectors dispatch methods through the `vec` library,
                         // exactly like strings: `v:length()` == vec.length(v).
                         #[cfg(feature = "vector")]
-                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => {
+                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) => {
                             match self.vec_lib {
                                 Value::Table(t) => t.borrow().get_value(&key),
                                 _ => Value::Nil,
@@ -3381,15 +3587,12 @@ impl<'gc> VM<'gc> {
                         // registry (same lookup as `ud.method`), leaving [method,
                         // receiver] so the userdata is passed as the implicit `self`.
                         Value::UserData(ud) => {
-                            let name = field_key(&key);
-                            let mut mu = (*ud).borrow_mut(ep.mc);
-                            let rud = mu.deref_mut();
-                            match crate::userdata::vm_integration::get_field(
+                            match crate::userdata::vm_integration::get_field_key(
                                 self,
                                 &self.userdata_registry,
                                 ep.mc,
-                                rud,
-                                &name,
+                                &ud.borrow(),
+                                &key,
                             ) {
                                 Ok(v) => v,
                                 Err(e) => break Err(e),
@@ -3405,7 +3608,47 @@ impl<'gc> VM<'gc> {
                     let table_point = self.stack_count - u;
 
                     match &self.stack[table_point] {
+                        // `ud.field`: straight to the getter; the value replaces the
+                        // receiver and the key slot is dropped.
+                        Value::UserData(ud) if *depth == 1 => {
+                            match crate::userdata::vm_integration::get_field_key(
+                                self,
+                                &self.userdata_registry,
+                                ep.mc,
+                                &ud.borrow(),
+                                &self.stack[table_point + 1],
+                            ) {
+                                Ok(v) => {
+                                    self.stack_count = table_point + 1;
+                                    self.stack[table_point] = v;
+                                    self.stack[table_point + 1] = Value::Nil;
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        }
                         Value::Table(_) | Value::UserData(_) => {
+                            // `t.k` / `t[k]` that hits, or misses on a table with no
+                            // metatable: the value replaces the receiver in place.
+                            if *depth == 1 {
+                                if let Value::Table(t) = self.stack[table_point] {
+                                    let found = {
+                                        let tb = t.borrow();
+                                        let raw = tb.get_value(&self.stack[table_point + 1]);
+                                        if !matches!(raw, Value::Nil) || !tb.has_metatable() {
+                                            Some(raw)
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(v) = found {
+                                        self.stack_count = table_point + 1;
+                                        self.stack[table_point] = v;
+                                        self.stack[table_point + 1] = Value::Nil;
+                                        ip += 1;
+                                        continue;
+                                    }
+                                }
+                            }
                             match self.operate_table(ep, *depth, None) {
                                 Ok(_) => {}
                                 Err(e) => break Err(e),
@@ -3417,7 +3660,9 @@ impl<'gc> VM<'gc> {
                         // A longer chain (`v.x.y`) goes through operate_table, which
                         // reports indexing the component.
                         #[cfg(feature = "vector")]
-                        v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_)) if *depth == 1 => {
+                        v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_))
+                            if *depth == 1 =>
+                        {
                             match vector_field(v, &self.stack[table_point + 1]) {
                                 Ok(c) => {
                                     self.stack_count = table_point + 1;
@@ -3427,7 +3672,7 @@ impl<'gc> VM<'gc> {
                             }
                         }
                         #[cfg(feature = "vector")]
-                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) => {
+                        Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_) | Value::Quat(_) => {
                             if let Err(e) = self.operate_table(ep, *depth, None) {
                                 break Err(e);
                             }
@@ -3453,7 +3698,10 @@ impl<'gc> VM<'gc> {
                 OpCode::TABLE_GET_BY_CONSTANT { constant } => {
                     let key = *Self::get_chunk(&frame).get_constant(*constant);
                     match *self.peek() {
-                        Value::Table(t) => *self.peek_mut() = Self::meta_index_get(t, &key),
+                        Value::Table(t) => match self.meta_index_get(ep.mc, t, &key) {
+                            Ok(v) => *self.peek_mut() = v,
+                            Err(e) => break Err(e),
+                        },
                         #[cfg(feature = "vector")]
                         v @ (Value::Vec2(_) | Value::Vec3(_) | Value::Vec4(_)) => {
                             match vector_field(&v, &key) {
@@ -3561,6 +3809,8 @@ impl<'gc> VM<'gc> {
             (Value::Vec3(a), Value::Vec3(b)) => a == b,
             #[cfg(feature = "vector")]
             (Value::Vec4(a), Value::Vec4(b)) => a == b,
+            #[cfg(feature = "vector")]
+            (Value::Quat(a), Value::Quat(b)) => a == b,
             (_, _) => false,
         }
     }
@@ -3933,24 +4183,83 @@ impl<'gc> VM<'gc> {
     /// through nested metatables, the basis of class inheritance). A function-valued
     /// `__index` would require invoking a closure mid-lookup and is not yet handled
     /// here — such a key resolves to `Nil` for now.
+    #[inline(always)]
     fn meta_index_get(
+        &mut self,
+        mc: &Mutation<'gc>,
+        current: Gc<'gc, RefLock<Table<'gc>>>,
+        key: &Value<'gc>,
+    ) -> Result<Value<'gc>, SiltError> {
+        // The key is present, or there is no metatable to ask: the common case
+        // stays inline in the dispatch loop.
+        {
+            let t = current.borrow();
+            let raw = t.get_value(key);
+            if !matches!(raw, Value::Nil) || !t.has_metatable() {
+                return Ok(raw);
+            }
+        }
+        self.meta_index_chain(mc, current, key)
+    }
+
+    #[inline(never)]
+    fn meta_index_chain(
+        &mut self,
+        mc: &Mutation<'gc>,
         mut current: Gc<'gc, RefLock<Table<'gc>>>,
         key: &Value<'gc>,
-    ) -> Value<'gc> {
+    ) -> Result<Value<'gc>, SiltError> {
         // Bound the metatable chain to avoid spinning on a cyclic `__index`.
         for _ in 0..100 {
             let raw = current.borrow().get_value(key);
             if !matches!(raw, Value::Nil) {
-                return raw;
+                return Ok(raw);
             }
             // Bind before matching so the table borrow releases before we reassign.
             let next = current.borrow().meta_index();
             match next {
                 Some(Value::Table(idx)) => current = idx,
-                _ => return Value::Nil,
+                // `__index = function(t, k) … end`: called with the table whose lookup
+                // missed and the key; its first result is the value.
+                Some(f @ (Value::Closure(_) | Value::NativeFunction(_))) => {
+                    return self.call_protected(mc, f, &[Value::Table(current), *key]);
+                }
+                _ => return Ok(Value::Nil),
             }
         }
-        Value::Nil
+        Ok(Value::Nil)
+    }
+
+    /// `t[key] = value` honouring `__newindex`: when `key` is absent from `t` and its
+    /// metatable has a `__newindex`, a function is called as `f(t, key, value)` and a
+    /// table receives the assignment instead (itself subject to its own `__newindex`).
+    #[inline(never)]
+    fn meta_newindex_set(
+        &mut self,
+        mc: &Mutation<'gc>,
+        mut current: Gc<'gc, RefLock<Table<'gc>>>,
+        key: Value<'gc>,
+        value: Value<'gc>,
+    ) -> Result<(), SiltError> {
+        for _ in 0..100 {
+            let handler = {
+                let t = current.borrow();
+                match t.meta_newindex() {
+                    Some(h) if matches!(t.get_value(&key), Value::Nil) => Some(h),
+                    _ => None,
+                }
+            };
+            match handler {
+                Some(Value::Table(next)) => current = next,
+                Some(f @ (Value::Closure(_) | Value::NativeFunction(_))) => {
+                    self.call_protected(mc, f, &[Value::Table(current), key, value])?;
+                    return Ok(());
+                }
+                _ => break,
+            }
+        }
+        current.borrow_mut(mc).set(key, value);
+        Ok(())
     }
 
     fn operate_table(
@@ -3988,17 +4297,22 @@ impl<'gc> VM<'gc> {
                         Some(value) => {
                             match &current {
                                 Value::Table(t) => {
-                                    (*t).borrow_mut(ep.mc).set(key, value);
+                                    if t.borrow().has_metatable() {
+                                        self.meta_newindex_set(ep.mc, *t, key, value)?;
+                                    } else {
+                                        (*t).borrow_mut(ep.mc).set(key, value);
+                                    }
                                 }
+                                // The wrapper holds no `Gc`, and the payload sits behind
+                                // its own lock, so a shared borrow (no write barrier)
+                                // is enough even to set.
                                 Value::UserData(ud) => {
-                                    let name = field_key(&key);
-                                    let mut mu = (*ud).borrow_mut(ep.mc);
-                                    crate::userdata::vm_integration::set_field(
+                                    crate::userdata::vm_integration::set_field_key(
                                         self,
                                         &self.userdata_registry,
                                         ep.mc,
-                                        mu.deref_mut(),
-                                        &name,
+                                        &ud.borrow(),
+                                        &key,
                                         value,
                                     )?;
                                 }
@@ -4008,16 +4322,14 @@ impl<'gc> VM<'gc> {
                         }
                         None => {
                             let out = match &current {
-                                Value::Table(t) => Self::meta_index_get(*t, &key),
+                                Value::Table(t) => self.meta_index_get(ep.mc, *t, &key)?,
                                 Value::UserData(ud) => {
-                                    let name = field_key(&key);
-                                    let mut mu = (*ud).borrow_mut(ep.mc);
-                                    crate::userdata::vm_integration::get_field(
+                                    crate::userdata::vm_integration::get_field_key(
                                         self,
                                         &self.userdata_registry,
                                         ep.mc,
-                                        mu.deref_mut(),
-                                        &name,
+                                        &ud.borrow(),
+                                        &key,
                                     )?
                                 }
                                 v => vector_field(v, &key)?,
@@ -4028,16 +4340,15 @@ impl<'gc> VM<'gc> {
                     return Ok(());
                 } else {
                     let check = match &current {
-                        Value::Table(t) => t.borrow().getr(&key).cloned(),
+                        // through `__index`, like the final link: `obj.inherited.x`
+                        Value::Table(t) => Some(self.meta_index_get(ep.mc, *t, &key)?),
                         Value::UserData(ud) => {
-                            let name = field_key(&key);
-                            let mut mu = (*ud).borrow_mut(ep.mc);
-                            Some(crate::userdata::vm_integration::get_field(
+                            Some(crate::userdata::vm_integration::get_field_key(
                                 self,
                                 &self.userdata_registry,
                                 ep.mc,
-                                mu.deref_mut(),
-                                &name,
+                                &ud.borrow(),
+                                &key,
                             )?)
                         }
                         // a component is a number, so nothing past it can be indexed
@@ -4222,6 +4533,8 @@ impl<'gc> VM<'gc> {
         self.register_native_function(mc, "error", crate::standard::error);
         self.register_native_multi_function(mc, "pcall", crate::standard::lua_pcall);
         self.register_native_multi_function(mc, "select", crate::standard::lua_select);
+        self.register_native_function(mc, "rawget", crate::standard::rawget);
+        self.register_native_function(mc, "rawset", crate::standard::rawset);
         self.register_native_multi_function(mc, "next", crate::standard::lua_next);
         self.register_native_multi_function(mc, "pairs", crate::standard::lua_pairs);
         self.register_native_multi_function(mc, "ipairs", crate::standard::lua_ipairs);
@@ -4252,6 +4565,12 @@ impl<'gc> VM<'gc> {
         self.register_native_function_to(mc, &mut math, "sin", crate::standard::math_sin);
         self.register_native_function_to(mc, &mut math, "cos", crate::standard::math_cos);
         self.register_native_function_to(mc, &mut math, "tan", crate::standard::math_tan);
+        self.register_native_function_to(mc, &mut math, "asin", crate::standard::math_asin);
+        self.register_native_function_to(mc, &mut math, "acos", crate::standard::math_acos);
+        self.register_native_function_to(mc, &mut math, "atan", crate::standard::math_atan);
+        self.register_native_function_to(mc, &mut math, "exp", crate::standard::math_exp);
+        self.register_native_function_to(mc, &mut math, "log", crate::standard::math_log);
+        self.register_native_function_to(mc, &mut math, "fmod", crate::standard::math_fmod);
         self.register_native_function_to(mc, &mut math, "min", crate::standard::math_min);
         self.register_native_function_to(mc, &mut math, "max", crate::standard::math_max);
         self.register_native_function_to(mc, &mut math, "random", crate::standard::math_random);
@@ -4304,13 +4623,26 @@ impl<'gc> VM<'gc> {
         self.string_lib = string_t;
         self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "string")), string_t);
 
-        // Vector library (feature `vector`): global `vec2`/`vec3`/`vec4` constructors and
-        // the `vec` method table (`v:length()` etc., dispatched like the string library).
+        // Vector library (feature `vector`): global `vec2`/`vec3`/`vec4` constructors,
+        // the `quat` constructor table, and the `vec` method table shared by vectors and quats
+        // (`v:length()` etc., dispatched like the string library).
         #[cfg(feature = "vector")]
         {
             self.register_native_function(mc, "vec2", crate::vector_lib::vec2);
             self.register_native_function(mc, "vec3", crate::vector_lib::vec3);
             self.register_native_function(mc, "vec4", crate::vector_lib::vec4);
+            // `quat` is a table of constructors (`quat.axis`, ...) that can also be
+            // called: `quat(x, y, z, w)` / `quat()` go through its `__call`.
+            let mut quat = self.raw_table();
+            self.register_native_function_to(mc, &mut quat, "axis", crate::vector_lib::quat_axis);
+            self.register_native_function_to(mc, &mut quat, "euler", crate::vector_lib::quat_euler);
+            self.register_native_function_to(mc, &mut quat, "between", crate::vector_lib::quat_between);
+            self.register_native_function_to(mc, &mut quat, "look", crate::vector_lib::quat_look);
+            let mut quat_meta = self.raw_table();
+            self.register_native_function_to(mc, &mut quat_meta, "__call", crate::vector_lib::quat_call);
+            quat.set_metatable(self.wrap_table(mc, quat_meta));
+            let quat_t = self.wrap_table(mc, quat);
+            self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "quat")), quat_t);
             let mut vec = self.raw_table();
             self.register_native_function_to(mc, &mut vec, "length", crate::vector_lib::length);
             self.register_native_function_to(
@@ -4335,6 +4667,21 @@ impl<'gc> VM<'gc> {
                 "ray_triangle",
                 crate::vector_lib::ray_triangle,
             );
+            self.register_native_function_to(mc, &mut vec, "min", crate::vector_lib::min);
+            self.register_native_function_to(mc, &mut vec, "max", crate::vector_lib::max);
+            self.register_native_function_to(mc, &mut vec, "abs", crate::vector_lib::abs);
+            self.register_native_function_to(mc, &mut vec, "floor", crate::vector_lib::floor);
+            self.register_native_function_to(mc, &mut vec, "clamp", crate::vector_lib::clamp);
+            self.register_native_function_to(mc, &mut vec, "angle", crate::vector_lib::angle);
+            self.register_native_function_to(mc, &mut vec, "project", crate::vector_lib::project);
+            self.register_native_function_to(mc, &mut vec, "with_x", crate::vector_lib::with_x);
+            self.register_native_function_to(mc, &mut vec, "with_y", crate::vector_lib::with_y);
+            self.register_native_function_to(mc, &mut vec, "with_z", crate::vector_lib::with_z);
+            self.register_native_function_to(mc, &mut vec, "with_w", crate::vector_lib::with_w);
+            self.register_native_function_to(mc, &mut vec, "inverse", crate::vector_lib::inverse);
+            self.register_native_function_to(mc, &mut vec, "slerp", crate::vector_lib::slerp);
+            self.register_native_function_to(mc, &mut vec, "euler", crate::vector_lib::euler);
+            self.register_native_function_to(mc, &mut vec, "axis", crate::vector_lib::axis);
             let vec_t = self.wrap_table(mc, vec);
             self.vec_lib = vec_t;
             self.globals.borrow_mut(mc).set(Value::String(LuaStr::gc(mc, "vec")), vec_t);

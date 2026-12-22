@@ -183,7 +183,7 @@ test binary.
   - Tests: `bitwise`, `bitwise_precedence` (`tests/arithmetic.rs`), `bitwise_on_non_integer_errors`
     (`tests/errors.rs`). `cargo test -- --ignored` no longer hangs.
   - **Not done (separate):** table `__band`/etc metamethods aren't dispatched (tables error); hex
-    integer literals (`0xff`) are unrelated and still unsupported by the lexer.
+    integer literals (`0xff`) and exponents (`1e3`) lex since 2026-11 (`tests/number_literals.rs`).
 
 ---
 
@@ -443,13 +443,14 @@ test binary.
 - **Base ✅:** `type`, `tostring` (scalars via `coerce_string`; reference types now get a
   Lua-style `table: 0xADDR` / `function: 0xADDR` identity so distinct tables/functions no longer
   compare equal — 2026-07), `tonumber` (incl. base arg + `0x`), `assert`, `error`,
-  `next`, `pairs`, `ipairs` (multi-return — see §2.7). Still TODO: `xpcall`,
-  `rawget`/`rawset`/`rawequal`/`rawlen`, `unpack` — all now unblocked by the native multi-return
+  `next`, `pairs`, `ipairs` (multi-return — see §2.7). `rawget`/`rawset` ✅ (2026-11). Still TODO: `xpcall`,
+  `rawequal`/`rawlen`, `unpack` — all now unblocked by the native multi-return
   ABI.
 - **`math` ✅:** `floor`, `ceil`, `abs`, `sqrt`, `sin`/`cos`/`tan`, `min`, `max`, `random`,
   `randomseed` (thread-local xorshift, no `rand` dep), `huge`, `pi`, `maxinteger`, `mininteger`.
   `modf` ✅ (returns integral+fractional as a typed tuple — the first consumer of the
-  mlua-style multi-return reshape, see below). Still TODO: `fmod`, `tointeger`, `type`.
+  mlua-style multi-return reshape, see below). `atan(y[, x])`, `asin`, `acos`, `exp`, `log(x[, base])`, `fmod` ✅ (2026-11,
+  `tests/math_table_sort.rs`). Still TODO: `tointeger`, `type`.
 
   **Native multi-return reshape (2026-07, `value.rs`):** `ToLuaMulti` now follows mlua's
   model — blanket `impl<T: ToLua> ToLuaMulti for T` (single→one value), explicit tuple
@@ -469,7 +470,9 @@ test binary.
 - **`table`:** `insert` ✅ (append `insert(t,v)` + positional `insert(t,pos,v)` with shift-up),
   `remove` ✅ (default removes last `#t`; positional `remove(t,pos)` shifts the rest down;
   returns the removed value, nil on empty — fixed 2026-07, was calling `insert`/`push` and never
-  removed anything), `concat` ✅ (with/without separator). Still TODO: `sort`, `unpack`, `pack`.
+  removed anything), `concat` ✅ (with/without separator). `sort` ✅ (2026-11: stable merge sort,
+  optional script or native comparator called through `call_protected`;
+  `tests/math_table_sort.rs`). Still TODO: `pack`.
   All in `tests/tables.rs`.
 - **`os`/`io`:** not started.
 
@@ -776,3 +779,30 @@ the PR-blocking path until CI timing is proven consistent (the prompt's own cave
 
 Each fix: remove the matching `#[ignore]`, watch it pass, and update the matching `PLAN.md`
 section to ✅.
+
+---
+
+## 2026-11 additions (coral handoff)
+
+Short index of what landed together; each has its own test file.
+
+- **Multiple assignment to field/index targets** (`t.x, t.y = 1, 2`, `t[i], t[j] = t[j], t[i]`):
+  `is_field_multi_assign` scans ahead on a clone of the lexer (now cheap: it borrows the source),
+  `field_multi_assign` compiles receivers+keys, then values, then `TABLE_SET_UNDER` per target
+  and a final `POPS`. `tests/multi_assign_fields.rs`.
+- **`continue`**: contextual statement (`continue_statement`), per-loop `continue_jumps` patched
+  after the body's `end_scope`; `repeat` pads not-yet-declared body locals with `NILS` and lands
+  on the `until` condition. Loops are parked across function bodies (`AssignmentState.loops`).
+  `tests/continue_stmt.rs`.
+- **Function-valued `__index` / `__newindex`** (and table-valued `__newindex`): `meta_index_get` /
+  `meta_newindex_set` call the handler through `call_protected`, which now returns the callee's
+  real `Value` (`raw_return` / `raw_result`) instead of an `ExVal` round trip. Nested interpreter
+  loops are capped by `MAX_NESTED_RUNS`. `tests/metatables.rs`.
+- **`quat`** value type and more vector methods (`src/vec.rs`, `src/vector_lib.rs`):
+  `tests/quat.rs`, `tests/vectors.rs`.
+- **Userdata**: the `drain_userdata` weak list prunes dead handles (`prune_before_push`), members
+  resolve through one prehashed map, and `ud.x` has a direct path in `TABLE_GET`/`TABLE_SET`.
+  Bench: `cargo bench --bench userdata`. `tests/userdata_weak_list.rs`,
+  `tests/userdata_field_rmw.rs`.
+- **wasm**: `clock` no longer touches `SystemTime` on `wasm32-unknown-unknown`
+  (`tests/embed_override.rs` shows overriding `print`/`clock`).

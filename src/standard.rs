@@ -23,8 +23,17 @@ fn make_native_multi<'gc>(
 /// `os.clock()`: seconds since the program started, from a monotonic clock (Lua's
 /// is processor time, which std can't read; for timing code the two agree).
 pub fn os_clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'lua> {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    Ok(Value::Number(START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()))
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        Ok(Value::Number(START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()))
+    }
+    // no `Instant` there (it panics): wall-clock seconds since the first call
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        static START: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+        Ok(Value::Number(now_seconds() - *START.get_or_init(now_seconds)))
+    }
 }
 
 /// `os.time()`: whole seconds since the Unix epoch. The table form
@@ -33,20 +42,40 @@ pub fn os_time<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, args: Vec<Value<'lua>
     if !matches!(args.first(), None | Some(Value::Nil)) {
         return Err(SiltError::Custom("os.time with a date table is not supported".into()));
     }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    Ok(Value::Integer(secs))
+    Ok(Value::Integer(now_seconds() as i64))
 }
 
+/// `clock()` — seconds since the Unix epoch, as a float.
+///
+/// On `wasm32-unknown-unknown` there is no system clock (`SystemTime::now()` panics
+/// there): with the `wasm` feature this reads JavaScript's `Date.now()`, and without
+/// it `clock()` returns 0. An embedder targeting wasm should register its own `clock`
+/// (same name, after `load_standard_library`) backed by whatever timer its host has.
 pub fn clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'lua> {
-    Ok(Value::Number(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64(),
-    ))
+    Ok(Value::Number(now_seconds()))
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn now_seconds() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
+fn now_seconds() -> f64 {
+    use wasm_bindgen::prelude::*;
+    #[wasm_bindgen]
+    extern "C" {
+        #[wasm_bindgen(js_namespace = Date, js_name = now)]
+        fn date_now() -> f64;
+    }
+    date_now() / 1000.0
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "wasm")))]
+fn now_seconds() -> f64 {
+    0.0
 }
 
 pub fn print<'lua>(vm: &mut VM<'lua>, mc: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
@@ -103,8 +132,12 @@ pub fn table_sort<'lua>(
 ) -> Result<Vec<Value<'lua>>, SiltError> {
     let t = match args.first() {
         Some(Value::Table(t)) => *t,
-        Some(v) => return Err(SiltError::VmNonTableOperations(v.to_error())),
-        None => return Err(SiltError::VmNonTableOperations(Value::Nil.to_error())),
+        other => {
+            return Err(SiltError::Custom(format!(
+                "bad argument #1 to 'sort' (table expected, got {})",
+                other.map_or("no value", |v| v.type_name())
+            )))
+        }
     };
     let comp = match args.get(1) {
         None | Some(Value::Nil) => None,
@@ -503,6 +536,33 @@ pub fn error<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> In
 // Iteration: next / pairs / ipairs (multi-return)
 // ============================================================================
 
+/// `rawget(t, k)` — `t[k]` without consulting `__index`.
+pub fn rawget<'lua>(
+    _: &mut VM<'lua>,
+    _: &Mutation<'lua>,
+    (t, k): (Value<'lua>, Value<'lua>),
+) -> InnerResult<'lua> {
+    match t {
+        Value::Table(t) => Ok(t.borrow().get_value(&k)),
+        _ => Err(SiltError::Custom("bad argument #1 to 'rawget' (table expected)".into())),
+    }
+}
+
+/// `rawset(t, k, v)` — `t[k] = v` without consulting `__newindex`; returns `t`.
+pub fn rawset<'lua>(
+    _: &mut VM<'lua>,
+    mc: &Mutation<'lua>,
+    (t, k, v): (Value<'lua>, Value<'lua>, Value<'lua>),
+) -> InnerResult<'lua> {
+    match t {
+        Value::Table(tb) => {
+            tb.borrow_mut(mc).set(k, v);
+            Ok(t)
+        }
+        _ => Err(SiltError::Custom("bad argument #1 to 'rawset' (table expected)".into())),
+    }
+}
+
 /// `next(t [,k])` — stateless step over a table; returns the next key/value, or
 /// a single `nil` when exhausted.
 pub fn lua_next<'lua>(
@@ -660,6 +720,68 @@ pub fn math_cos<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) ->
 }
 pub fn math_tan<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
     math_unary(&args, "tan", f64::tan)
+}
+
+pub fn math_asin<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    math_unary(&args, "asin", f64::asin)
+}
+pub fn math_acos<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    math_unary(&args, "acos", f64::acos)
+}
+pub fn math_exp<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    math_unary(&args, "exp", f64::exp)
+}
+
+/// The numeric argument at `idx` (0-based), or Lua's "bad argument" error.
+fn math_arg(args: &[Value], idx: usize, name: &str) -> Result<f64, SiltError> {
+    args.get(idx).and_then(to_f64).ok_or_else(|| {
+        SiltError::Custom(format!("bad argument #{} to '{}' (number expected)", idx + 1, name))
+    })
+}
+
+/// `math.atan(y [, x])` — the angle of the point `(x, y)` in radians, using the signs
+/// of both to pick the quadrant (Lua 5.4; `x` defaults to 1, giving a plain arctangent).
+pub fn math_atan<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    let y = math_arg(&args, 0, "atan")?;
+    let x = match args.get(1) {
+        None | Some(Value::Nil) => 1.0,
+        Some(_) => math_arg(&args, 1, "atan")?,
+    };
+    Ok(Value::Number(y.atan2(x)))
+}
+
+/// `math.log(x [, base])` — natural logarithm, or the logarithm in `base`.
+pub fn math_log<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    let x = math_arg(&args, 0, "log")?;
+    let n = match args.get(1) {
+        None | Some(Value::Nil) => x.ln(),
+        Some(_) => {
+            let base = math_arg(&args, 1, "log")?;
+            if base == 2.0 {
+                x.log2()
+            } else if base == 10.0 {
+                x.log10()
+            } else {
+                x.ln() / base.ln()
+            }
+        }
+    };
+    Ok(Value::Number(n))
+}
+
+/// `math.fmod(a, b)` — remainder of `a / b` with the quotient rounded towards zero, so
+/// the result takes the sign of `a` (unlike `%`, which takes the sign of `b`). Two
+/// integers give an integer; a zero integer divisor is an error.
+pub fn math_fmod<'lua>(_: &mut VM, _: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
+    if let (Some(Value::Integer(a)), Some(Value::Integer(b))) = (args.first(), args.get(1)) {
+        if *b == 0 {
+            return Err(SiltError::Custom("bad argument #2 to 'fmod' (zero)".into()));
+        }
+        return Ok(Value::Integer(a.wrapping_rem(*b)));
+    }
+    let a = math_arg(&args, 0, "fmod")?;
+    let b = math_arg(&args, 1, "fmod")?;
+    Ok(Value::Number(a % b))
 }
 
 /// Shared implementation for min/max; `want_max` selects the direction.

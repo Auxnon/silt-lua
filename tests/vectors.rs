@@ -160,3 +160,81 @@ fn entity_reads_initial_vector() {
     let out = run_ent("local e = make_ent() local p = e.pos return p.x + p.z");
     assert_eq!(out, ExVal::Number(4.0)); // 1 + 3
 }
+
+// ---- more methods: lerp/min/max/abs/floor/clamp/angle/project/reflect/with_* -----
+
+fn yes(src: &str) {
+    assert_eq!(simple(src), ExVal::Bool(true), "{src}");
+}
+
+#[test]
+fn method_lerp() {
+    yes("return vec2(0, 10):lerp(vec2(10, 20), 0.5) == vec2(5, 15)");
+    yes("return vec3(0, 0, 0):lerp(vec3(2, 4, 6), 0.5) == vec3(1, 2, 3)");
+    yes("return vec4(1, 1, 1, 1):lerp(vec4(3, 3, 3, 3), 0) == vec4(1, 1, 1, 1)");
+    yes("return vec4(1, 1, 1, 1):lerp(vec4(3, 3, 3, 3), 1) == vec4(3, 3, 3, 3)");
+}
+
+#[test]
+fn method_min_max_abs_floor() {
+    yes("return vec3(1, 5, 3):min(vec3(4, 2, 6)) == vec3(1, 2, 3)");
+    yes("return vec3(1, 5, 3):max(vec3(4, 2, 6)) == vec3(4, 5, 6)");
+    yes("return vec2(1, 5):min(vec2(4, 2)) == vec2(1, 2)");
+    yes("return vec4(1, 5, 3, 0):max(vec4(4, 2, 6, -1)) == vec4(4, 5, 6, 0)");
+    yes("return vec3(-1, 2, -3):abs() == vec3(1, 2, 3)");
+    yes("return vec2(1.5, -1.5):floor() == vec2(1, -2)");
+    yes("return vec4(0.9, 1.1, -0.1, 2):floor() == vec4(0, 1, -1, 2)");
+}
+
+#[test]
+fn method_clamp_vector_and_scalar_bounds() {
+    yes("return vec3(-5, 0.5, 5):clamp(0, 1) == vec3(0, 0.5, 1)");
+    yes("return vec3(-5, 0.5, 5):clamp(vec3(-1, 0, 0), vec3(1, 1, 2)) == vec3(-1, 0.5, 2)");
+    yes("return vec2(-5, 5):clamp(vec2(0, 0), 3) == vec2(0, 3)");
+    yes("return vec4(-5, 5, 1, 2):clamp(0, vec4(1, 1, 1, 1)) == vec4(0, 1, 1, 1)");
+}
+
+#[test]
+fn method_angle_between() {
+    assert!((num("return vec3(1,0,0):angle(vec3(0,2,0))") - std::f64::consts::FRAC_PI_2).abs() < EPS);
+    assert!((num("return vec2(1,0):angle(vec2(-3,0))") - std::f64::consts::PI).abs() < EPS);
+    assert!(num("return vec2(1,1):angle(vec2(2,2))").abs() < 1e-3);
+    assert!((num("return vec4(1,0,0,0):angle(vec4(0,0,0,1))") - std::f64::consts::FRAC_PI_2).abs() < EPS);
+}
+
+#[test]
+fn method_project_and_reflect() {
+    yes("return vec3(2, 3, 4):project(vec3(5, 0, 0)) == vec3(2, 0, 0)");
+    yes("return vec2(2, 3):project(vec2(0, 1)) == vec2(0, 3)");
+    // bounce off the floor (normal +Y)
+    yes("return vec3(1, -1, 0):reflect(vec3(0, 1, 0)) == vec3(1, 1, 0)");
+    yes("return vec2(1, -1):reflect(vec2(0, 1)) == vec2(1, 1)");
+}
+
+#[test]
+fn method_with_component_returns_a_new_vector() {
+    yes("local v = vec3(1, 2, 3) local w = v:with_x(9) return w == vec3(9, 2, 3) and v == vec3(1, 2, 3)");
+    yes("return vec3(1, 2, 3):with_y(9) == vec3(1, 9, 3)");
+    yes("return vec3(1, 2, 3):with_z(9) == vec3(1, 2, 9)");
+    yes("return vec2(1, 2):with_y(9) == vec2(1, 9)");
+    yes("return vec4(1, 2, 3, 4):with_w(9) == vec4(1, 2, 3, 9)");
+}
+
+#[test]
+fn new_methods_reject_bad_arguments() {
+    for src in [
+        "return vec2(1, 2):with_z(3)",
+        "return vec3(1, 2, 3):with_w(3)",
+        "return vec3(1, 2, 3):with_x('a')",
+        "return vec3(1, 2, 3):min(vec2(1, 2))",
+        "return vec3(1, 2, 3):lerp(vec3(1, 2, 3))",
+        "return vec3(1, 2, 3):clamp(vec2(0, 0), 1)",
+        "return vec3(1, 2, 3):angle(1)",
+        "return vec3(1, 2, 3):reflect()",
+    ] {
+        match simple(src) {
+            ExVal::String(s) => assert!(s.contains("bad argument"), "{src}: {s}"),
+            other => panic!("expected an error for {src}, got {other:?}"),
+        }
+    }
+}

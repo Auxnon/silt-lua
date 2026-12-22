@@ -126,6 +126,8 @@ pub enum ValueTypes {
     Vec3,
     #[cfg(feature = "vector")]
     Vec4,
+    #[cfg(feature = "vector")]
+    Quat,
 }
 
 #[derive(Clone)]
@@ -340,6 +342,8 @@ impl std::fmt::Display for ValueTypes {
             ValueTypes::Vec3 => write!(f, "vec3"),
             #[cfg(feature = "vector")]
             ValueTypes::Vec4 => write!(f, "vec4"),
+            #[cfg(feature = "vector")]
+            ValueTypes::Quat => write!(f, "quat"),
         }
     }
 }

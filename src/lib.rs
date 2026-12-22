@@ -42,7 +42,7 @@ pub mod vec;
 pub(crate) mod vector_lib;
 
 #[cfg(feature = "vector")]
-pub use self::vec::{Vec2, Vec3, Vec4};
+pub use self::vec::{Quat, Vec2, Vec3, Vec4};
 
 #[cfg(feature = "wasm")]
 use wasm_bindgen::prelude::*;
