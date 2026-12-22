@@ -3587,6 +3587,189 @@ fn vararg_variable(
     Ok(())
 }
 
+/// Scan ahead (on a copy of the token stream, positioned just after a statement's
+/// leading name) for `name{.f|[k]} , name{.f|[k]} … =`: an assignment with two or more
+/// targets, at least one of them a field or index. Anything else at bracket depth 0
+/// (an operator, a call, a keyword) means this is not such an assignment.
+fn is_field_multi_assign(it: &Peekable<Lexer>) -> bool {
+    let mut ahead = it.clone();
+    let mut next = move || loop {
+        match ahead.next() {
+            Some(Ok((Token::Comment, _))) => continue,
+            Some(Ok((t, _))) => return Some(t),
+            _ => return None,
+        }
+    };
+    let (mut targets, mut indexed) = (1, false);
+    loop {
+        match next() {
+            Some(Token::Dot) => {
+                if !matches!(next(), Some(Token::Identifier(_))) {
+                    return false;
+                }
+                indexed = true;
+            }
+            Some(Token::OpenBracket) => {
+                let mut depth = 1;
+                while depth > 0 {
+                    match next() {
+                        Some(Token::OpenBracket | Token::OpenParen | Token::OpenBrace) => depth += 1,
+                        Some(Token::CloseBracket | Token::CloseParen | Token::CloseBrace) => {
+                            depth -= 1
+                        }
+                        Some(_) => {}
+                        None => return false,
+                    }
+                }
+                indexed = true;
+            }
+            Some(Token::Comma) => {
+                if !matches!(next(), Some(Token::Identifier(_))) {
+                    return false;
+                }
+                targets += 1;
+            }
+            Some(Token::Assign) => return indexed && targets > 1,
+            _ => return false,
+        }
+    }
+}
+
+/// Compile a multiple assignment that has field/index targets (see
+/// `is_field_multi_assign`); `first` is the already-consumed leading name. Lua order:
+/// every target's receiver and keys are evaluated left to right, then every value, and
+/// only then are the assignments made, left to right. The stack is
+/// `[recv, keys…]* v1 … vn`, held as hidden locals while each target copies its
+/// operands back up and runs an ordinary setter; a final `POPS` drops them all.
+fn field_multi_assign<'c>(
+    this: &mut Compiler,
+    mc: &Mutation<'c>,
+    f: FnRef<'_, 'c>,
+    it: &mut Peekable<Lexer>,
+    first: String,
+) -> Catch {
+    /// A plain variable's setter, or a field with this many keys on the stack.
+    enum Target {
+        Var(OpCode),
+        Field(u8),
+    }
+    let mut targets: Vec<Target> = Vec::new();
+    this.set_can_multivar_set(false);
+    let mut ident = first;
+    loop {
+        let ops = resolve_etters(this, mc, f, it, ident);
+        if matches!(this.peek(it)?, Token::Dot | Token::OpenBracket) {
+            this.emit_at(f, ops.1);
+            let count = table_indexer(this, mc, f, it)?;
+            targets.push(Target::Field(count as u8));
+        } else {
+            targets.push(Target::Var(ops.0));
+        }
+        if !matches!(this.peek(it)?, Token::Comma) {
+            break;
+        }
+        this.eat(it);
+        let (res, loc) = this.pop(it);
+        this.current_location = loc;
+        ident = match res? {
+            Token::Identifier(i) => i,
+            other => return Err(this.error_at(SiltError::InvalidAssignment(other))),
+        };
+    }
+    match this.peek(it)? {
+        Token::Assign => this.eat(it),
+        other => {
+            let other = other.clone();
+            return Err(this.error_at(SiltError::InvalidAssignment(other)));
+        }
+    }
+
+    // The values: adjusted to one per target exactly as the plain-name path does.
+    let need = targets.len() as isize;
+    this.expected_multi = need as u8;
+    this.set_expression_count(1);
+    this.override_pop();
+    expression(this, mc, f, it, false)?;
+    this.set_can_multivar_set(true);
+    let remainder = need - this.get_expression_count() as isize;
+    match remainder.cmp(&0) {
+        Ordering::Greater => match f.chunk.read_last_code() {
+            OpCode::CALL(u, _, v) => {
+                f.chunk.patch_last(OpCode::CALL(*u, (remainder + 1) as u8, *v));
+            }
+            OpCode::VARARG { .. } => {}
+            _ => this.emit_at(f, OpCode::NILS(remainder as u8)),
+        },
+        Ordering::Less => this.emit_at(f, OpCode::POPS((-remainder) as u8)),
+        Ordering::Equal => {}
+    }
+
+    // The stack now holds every target's receiver and keys, then one value per
+    // target, all above this statement's locals. Name them as hidden locals so each
+    // target can copy its receiver, keys and value back to the top with GET_LOCAL
+    // and run an ordinary setter; then drop them all. (No opcode of its own: every
+    // new opcode costs the whole dispatch loop a little.)
+    let held: usize = targets
+        .iter()
+        .map(|t| match t {
+            Target::Var(_) => 0,
+            Target::Field(depth) => *depth as usize + 1,
+        })
+        .sum::<usize>()
+        + targets.len();
+    let first = this.locals.len();
+    for _ in 0..held {
+        add_local_placeholder(this)?;
+    }
+    // each hidden slot has the type of what was pushed into it, so a typed field
+    // checks its value as in a single assignment
+    #[cfg(feature = "typing")]
+    {
+        let types = this.tc_top_n(held);
+        for (l, ty) in this.locals[first..].iter_mut().zip(types) {
+            l.ty = ty;
+        }
+    }
+    let mut operand = first;
+    let mut value = first + held - targets.len();
+    for target in targets.iter() {
+        match target {
+            Target::Var(setter) => {
+                let slot = slot_of_local(this, value);
+                this.emit_at(f, OpCode::GET_LOCAL { index: slot });
+                this.emit_at(f, setter.clone());
+            }
+            Target::Field(depth) => {
+                for k in 0..=*depth as usize {
+                    let slot = slot_of_local(this, operand + k);
+                    this.emit_at(f, OpCode::GET_LOCAL { index: slot });
+                }
+                operand += *depth as usize + 1;
+                let slot = slot_of_local(this, value);
+                this.emit_at(f, OpCode::GET_LOCAL { index: slot });
+                this.emit_at(f, OpCode::TABLE_SET { depth: *depth });
+            }
+        }
+        value += 1;
+    }
+    for _ in 0..held {
+        this.locals.pop();
+        this.local_count -= 1;
+    }
+    this.emit_at(f, OpCode::POPS(held as u8));
+    Ok(())
+}
+
+/// The stack slot of `locals[i]`, relative to the current function's frame.
+fn slot_of_local(this: &Compiler, i: usize) -> u8 {
+    let offset = if this.functional_depth > 0 {
+        this.local_functional_offset[this.functional_depth - 1]
+    } else {
+        0
+    };
+    (i - offset) as u8
+}
+
 fn resolve_etters<'c>(
     this: &mut Compiler,
     mc: &Mutation<'c>,
@@ -3749,6 +3932,21 @@ fn named_variable<'c>(
             this.override_pop();
             return Ok(());
         }
+    }
+
+    // `t.x, t.y = …` / `a, t[i] = …`: a target list with a field or index in it. The
+    // comma walk below only understands plain names, so these get their own path.
+    if can_assign
+        && this.can_multivar_set
+        && !this.local_declare_mode
+        && !this.global_declare_mode
+        && matches!(this.peek(it)?, Token::Dot | Token::OpenBracket | Token::Comma)
+        && is_field_multi_assign(it)
+    {
+        return match t {
+            Token::Identifier(ident) => field_multi_assign(this, mc, f, it, ident),
+            _ => unreachable!(),
+        };
     }
 
     #[cfg(feature = "typing")]
@@ -4379,6 +4577,9 @@ fn tabulate<'c>(
     // not immediately closed
     if !matches!(this.peek(it)?, &Token::CloseBrace) {
         this.set_arg_mode(true);
+        // `{t.x, y = 5}`: the fields are values, never a multiple-assignment target list
+        let prev_multivar = this.can_multivar_set;
+        this.set_can_multivar_set(false);
         let mut count = 0;
         // the last field was a positional call (`{a, f()}`), which then spreads
         let mut call_last;
@@ -4471,6 +4672,7 @@ fn tabulate<'c>(
             this.emit_at(f, OpCode::TABLE_BUILD { count, variadic });
         }
         this.set_arg_mode(false);
+        this.set_can_multivar_set(prev_multivar);
     }
 
     expect_token!(

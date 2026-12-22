@@ -11,10 +11,12 @@ enum Mode {
     Typer,
     // LookAhead,
 }
+/// Cloning is cheap (the char iterator borrows `source`), which lets the compiler scan
+/// ahead on a copy when a statement's meaning depends on a later token.
 #[derive(Clone)]
 pub struct Lexer<'c> {
     pub source: &'c str,
-    pub iterator: std::iter::Peekable<std::vec::IntoIter<char>>,
+    pub iterator: std::iter::Peekable<std::str::Chars<'c>>,
     /// index 0 of our current token, the start of it's string
     pub start_token: usize,
     /// the very end of our code string, or length
@@ -73,8 +75,7 @@ impl Iterator for Lexer<'_> {
 impl<'c> Lexer<'c> {
     pub fn new(source: &'c str) -> Self {
         let len = source.len();
-        // TODO is this insane?
-        let chars = source.chars().collect::<Vec<_>>().into_iter().peekable();
+        let chars = source.chars().peekable();
         Lexer {
             source,
             start_token: 0,
