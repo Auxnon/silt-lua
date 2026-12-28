@@ -23,17 +23,7 @@ fn make_native_multi<'gc>(
 /// `os.clock()`: seconds since the program started, from a monotonic clock (Lua's
 /// is processor time, which std can't read; for timing code the two agree).
 pub fn os_clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'lua> {
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    {
-        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        Ok(Value::Number(START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()))
-    }
-    // no `Instant` there (it panics): wall-clock seconds since the first call
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    {
-        static START: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-        Ok(Value::Number(now_seconds() - *START.get_or_init(now_seconds)))
-    }
+    Ok(Value::Number(time::running()))
 }
 
 /// `os.time()`: whole seconds since the Unix epoch. The table form
@@ -42,40 +32,69 @@ pub fn os_time<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, args: Vec<Value<'lua>
     if !matches!(args.first(), None | Some(Value::Nil)) {
         return Err(SiltError::Custom("os.time with a date table is not supported".into()));
     }
-    Ok(Value::Integer(now_seconds() as i64))
+    Ok(Value::Integer(time::since_epoch() as i64))
 }
 
 /// `clock()` — seconds since the Unix epoch, as a float.
 ///
 /// On `wasm32-unknown-unknown` there is no system clock (`SystemTime::now()` panics
-/// there): with the `wasm` feature this reads JavaScript's `Date.now()`, and without
-/// it `clock()` returns 0. An embedder targeting wasm should register its own `clock`
-/// (same name, after `load_standard_library`) backed by whatever timer its host has.
+/// there): with the `js-clock` feature this and `os.clock`/`os.time` read JavaScript's
+/// clocks, and without it they return 0. An embedder on a wasm host with no JavaScript
+/// should register its own (after `load_standard_library`).
 pub fn clock<'lua>(_: &mut VM<'lua>, _: &Mutation<'lua>, _: ()) -> InnerResult<'lua> {
-    Ok(Value::Number(now_seconds()))
+    Ok(Value::Number(time::since_epoch()))
 }
 
+/// Where the time comes from: std, except on wasm32-unknown-unknown, where std's
+/// clocks panic.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn now_seconds() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0.0, |d| d.as_secs_f64())
+mod time {
+    use std::sync::OnceLock;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    pub fn since_epoch() -> f64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+    }
+
+    /// Seconds since the first call.
+    pub fn running() -> f64 {
+        static START: OnceLock<Instant> = OnceLock::new();
+        START.get_or_init(Instant::now).elapsed().as_secs_f64()
+    }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "wasm"))]
-fn now_seconds() -> f64 {
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "js-clock"))]
+mod time {
     use wasm_bindgen::prelude::*;
+
     #[wasm_bindgen]
     extern "C" {
         #[wasm_bindgen(js_namespace = Date, js_name = now)]
         fn date_now() -> f64;
+        // on the page, in a worker and in Node alike
+        #[wasm_bindgen(js_namespace = performance, js_name = now)]
+        fn performance_now() -> f64;
     }
-    date_now() / 1000.0
+
+    pub fn since_epoch() -> f64 {
+        date_now() / 1000.0
+    }
+
+    /// Seconds since the page (or the worker) started.
+    pub fn running() -> f64 {
+        performance_now() / 1000.0
+    }
 }
 
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "wasm")))]
-fn now_seconds() -> f64 {
-    0.0
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "js-clock")))]
+mod time {
+    pub fn since_epoch() -> f64 {
+        0.0
+    }
+
+    pub fn running() -> f64 {
+        0.0
+    }
 }
 
 pub fn print<'lua>(vm: &mut VM<'lua>, mc: &Mutation<'lua>, args: Vec<Value<'lua>>) -> InnerResult<'lua> {
