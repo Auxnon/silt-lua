@@ -25,6 +25,8 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
   `(): (number, ...string)` declares a variadic tail (`---@return T ...` in library files).
 - `table.sort` with an optional comparator (stable).
 - `os.clock` and `os.time`.
+- The `js-clock` feature: on wasm32-unknown-unknown, `clock`, `os.clock` and `os.time`
+  read JavaScript's clocks. For programs that embed silt; `wasm` implies it.
 - Number literals: exponents, hex integers and hex floats; decimal integers past 64 bits become floats.
 - String escapes: `\ddd`, `\xHH`, `\u{...}`, `\z`.
 - The `silt` CLI runs several files in order in one VM (`silt a.lua b.lua`), exiting 1 on an error.

@@ -71,7 +71,14 @@ silt = [
     "arrow",
     # "vectors",
 ]
-wasm=["wasm-bindgen", "serde", "serde-wasm-bindgen", "dep:serde_json"]
+# `run`, `lsp` and a print bridge exported to JavaScript, for silt as a wasm module
+# of its own (a playground). Something else built for wasm wants `js-clock` instead.
+wasm=["js-clock", "serde", "serde-wasm-bindgen", "dep:serde_json"]
+# On wasm32-unknown-unknown, read the time from JavaScript (`Date.now`,
+# `performance.now`) for `clock`, `os.clock` and `os.time`, which are 0 without it: std
+# has no clock there. Exports nothing, so a program that embeds silt can turn it on;
+# does nothing on other targets.
+js-clock=["dep:wasm-bindgen"]
 under-number = []
 bang = []
 global = []
