@@ -13,6 +13,8 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Added
 
+- `wgsl` feature: compile a live Lua function, and those it calls, to WGSL (`silt_lua::wgsl`),
+  vectors and quats included.
 - Destructuring: `local {x, y = py} = v` by field name, `local [a, b] = t` by position,
   also after `:=` and `=`, as `for` variables and as function and arrow parameters.
   Compiles to plain field reads; names can be typed.
@@ -43,6 +45,8 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Fixed
 
+- A `for` inside a `repeat`, or before a `break` in an outer loop, corrupted the stack: wrong
+  values or a panic. Every `for` also used up 3 of its function's 255 locals for good.
 - A call or `...` ending a longer list spreads all its values, as in Lua:
   `return a, f()`, `return ...`, `return a, ...` and `{a, f()}` used to keep one
   (`return ...` returned the function itself). Parentheses cut to one value

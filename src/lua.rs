@@ -1835,7 +1835,7 @@ impl<'gc> VM<'gc> {
     }
 
     /// The live value stack (for reading open upvalues from outside the interpreter loop).
-    #[cfg(feature = "snippets")]
+    #[cfg(any(feature = "snippets", feature = "wgsl"))]
     pub(crate) fn stack_slice(&self) -> &[Value<'gc>] {
         &self.stack
     }
