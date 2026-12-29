@@ -779,6 +779,8 @@ impl Compiler {
     /** Force stack to pop N values without usual niceties, this both emits opcode and drops off the emulated stack locals */
     fn force_stack_pop(&mut self, f: FnRef, n: usize) {
         self.locals.truncate(self.locals.len() - n);
+        // `break` and `repeat` pop by this count
+        self.local_count -= n;
         if n == 0 {
             return; // nothing to pop; avoid emitting a no-op POPS(0)
         }

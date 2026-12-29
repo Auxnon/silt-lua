@@ -43,6 +43,8 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Fixed
 
+- A `for` inside a `repeat`, or before a `break` in an outer loop, corrupted the stack: wrong
+  values or a panic. Every `for` also used up 3 of its function's 255 locals for good.
 - A call or `...` ending a longer list spreads all its values, as in Lua:
   `return a, f()`, `return ...`, `return a, ...` and `{a, f()}` used to keep one
   (`return ...` returned the function itself). Parentheses cut to one value
