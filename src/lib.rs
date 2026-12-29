@@ -19,6 +19,8 @@ mod token;
 pub mod types;
 pub mod userdata;
 pub mod value;
+#[cfg(feature = "wgsl")]
+pub mod wgsl;
 pub extern crate gc_arena;
 
 

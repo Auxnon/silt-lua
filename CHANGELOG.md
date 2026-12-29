@@ -13,6 +13,8 @@ before 0.4.0 were never tagged, so earlier entries are incomplete.
 
 ### Added
 
+- `wgsl` feature: compile a live Lua function, and those it calls, to WGSL (`silt_lua::wgsl`),
+  vectors and quats included.
 - Destructuring: `local {x, y = py} = v` by field name, `local [a, b] = t` by position,
   also after `:=` and `=`, as `for` variables and as function and arrow parameters.
   Compiles to plain field reads; names can be typed.

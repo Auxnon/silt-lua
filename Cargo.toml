@@ -110,6 +110,10 @@ lsp-server = ["lsp", "typing", "dep:serde_json"]
 # `vec2`/`vec3`/`vec4` constructors, `.x/.y/.z/.w` fields, operators, and a `vec`
 # method library. Off by default — opt-in for game/math embedders.
 vector = ["dep:glam"]
+# Compile a live Lua function, and those it calls, to WGSL source (`silt_lua::wgsl`), for
+# a host that draws or computes with it. Off by default: a program without a GPU has no
+# use for it. Writes text only, so it needs no graphics library.
+wgsl = ["vector"]
 dev-out = []
 
 [dependencies]
@@ -131,3 +135,5 @@ lending-iterator = "0.1.7"
 # release build, so Criterion adds zero overhead to normal consumers of the crate.
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# reads the WGSL that tests/wgsl.rs makes, to check that it is valid and to run it
+naga = { version = "30", default-features = false, features = ["wgsl-in"] }
